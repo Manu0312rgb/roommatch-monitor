@@ -2,7 +2,7 @@ name: Roommatch monitor
 
 on:
   schedule:
-    - cron: "0 * * * *"   # hourly: fits the free quota on a private repo
+    - cron: "*/30 * * * *"   # hourly: fits the free quota on a private repo
   workflow_dispatch:
 
 concurrency:
