@@ -1,0 +1,5 @@
+.venv/
+roommatch_profile/
+debug/
+*.log
+__pycache__/
