@@ -26,7 +26,24 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - run: playwright install --with-deps chromium
+      - name: Get Playwright version
+        id: pw-version
+        run: echo "version=$(pip show playwright | grep ^Version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+
+      - name: Install Chromium (first run / cache miss)
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries (cache hit)
+        if: steps.pw-cache.outputs.cache-hit == 'true'
+        run: playwright install-deps chromium
 
       - name: Scan Roommatch
         env:
