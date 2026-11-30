@@ -3,21 +3,24 @@ Roommatch auto-responder (runs once per execution, built for GitHub Actions).
 
 Flow of one run:
   1. Log in through ROOM.nl (same steps as roommatch_login_test.py).
-  2. Click "Matching offers" / "Passend aanbod" (personalised list).
-  3. Re-apply the filters: Delft + Den Haag (Regio Haaglanden/Leiden), direct offer only.
-  4. For every listing not handled yet:
-       - open the detail page,
+  2. Open the English listing page with the filters in LIST_URL below
+     (locations + optionally direct offer only). While logged in, this page shows
+     the matching offers for your account.
+  3. For every listing not handled yet:
+       - open it from the list (Respond only works after clicking the listing),
        - skip it if "Delete response" / "Verwijder reactie" is already there,
-       - skip it if it is not in Delft / Den Haag (safety net),
        - send the listing to Telegram,
-       - click "Respond" / "Reageer", close the reminder popup,
+       - click "Respond" / "Reageer", close the reminder popup (Escape),
          and confirm that "Delete response" / "Verwijder reactie" appeared,
        - send the outcome to Telegram.
-  5. State is kept in roommatch_seen.sqlite3 (table `offers`), committed by the workflow.
+  4. State is kept in roommatch_seen.sqlite3 (table `offers`), committed by the workflow.
+
+To add or remove areas, edit LOCATIONS below.
 
 Environment variables:
   ROOMMATCH_EMAIL, ROOMMATCH_PASSWORD            login (GitHub Secrets)
   ROOMMATCH_TELEGRAM_BOT_TOKEN / _CHAT_ID        notifications (GitHub Secrets)
+  ROOMMATCH_DIRECT_ONLY    "1" (default) direct offers only, "0" all offer types
   ROOMMATCH_AUTO_RESPOND   "1" (default) click Respond, "0" = notify only (dry run)
   ROOMMATCH_MAX_RESPONSES  max Respond clicks per run (default 5)
   ROOMMATCH_HEADLESS       "1" (default) headless, "0" to watch it locally
@@ -40,29 +43,30 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 
 START_URL = "https://www.roommatch.nl/"
 
-# Filters, kept in the raw (already encoded) form used by the Roommatch URL hash.
+# Listing page + filters, kept in the raw (already encoded) form used by the Roommatch
+# URL. To add an area, select it on the site and copy its `locatie=...` part here.
+BASE_LIST_URL = "https://www.roommatch.nl/en/offerings/to-rent"
+SORT = "gesorteerd-op=prijs%2B"  # price, ascending
+LOCATIONS = [
+    "Delft-Regio%2BHaaglanden%252F%2BLeiden",
+    "Den%2BHaag-Regio%2BHaaglanden%252F%2BLeiden",
+    "Leidschendam-Voorburg-Regio%2BHaaglanden%252F%2BLeiden",
+    "Midden-Delfland-Regio%2BHaaglanden%252F%2BLeiden",
+    "Den%2BHoorn-Midden-Delfland-Regio%2BHaaglanden%252F%2BLeiden",
+]
 # toekenning=3 -> direct offer ("direct aanbod") only.
 DIRECT_ONLY = os.getenv("ROOMMATCH_DIRECT_ONLY", "1").strip() == "1"
-FILTER_PARAMS = [
-    "locatie=Delft-Regio%2BHaaglanden%252F%2BLeiden",
-    "locatie=Den%2BHaag-Regio%2BHaaglanden%252F%2BLeiden",
-] + (["toekenning=3"] if DIRECT_ONLY else [])
-DEFAULT_SORT = "gesorteerd-op=zoekprofiel"
-EN_LIST_URL = "https://www.roommatch.nl/en/offerings/to-rent"
-OWN_PARAM_KEYS = {"locatie", "toekenning"}
+LIST_URL = BASE_LIST_URL + "#?" + "&".join(
+    [SORT] + [f"locatie={loc}" for loc in LOCATIONS] + (["toekenning=3"] if DIRECT_ONLY else [])
+)
 
 # English / Dutch (/ French for login) labels.
 LOGIN_LABEL = r"^(?:log\s*in|inloggen|se\s+connecter)$"
 ROOM_LOGIN_LABEL = r"(?:log\s*in|inloggen).*(?:via|met)\s*ROOM\.nl"
 NEXT_LABEL = r"^(?:next|suivant|volgende)$"
-MATCHING_LABEL = r"^\s*(?:matching\s+offers?|passend\s+aanbod)\b"
 RESPOND_LABEL = r"^\s*(?:respond|reageer)\s*$"
 DELETE_LABEL = r"^\s*(?:delete\s+response|verwijder\s+reactie)\s*$"
 CLOSE_LABEL = r"^\s*(?:close|sluiten|sluit|ok|okay|got\s*it|begrepen|understood|×|x)\s*$"
-
-# Safety net: only respond to listings whose main content mentions these places.
-CITY_RE = re.compile(r"\b(?:Delft|Den\s+Haag|The\s+Hague|'s-Gravenhage)\b", re.IGNORECASE)
-REQUIRE_CITY = os.getenv("ROOMMATCH_REQUIRE_CITY", "1").strip() == "1"
 
 HEADLESS = os.getenv("ROOMMATCH_HEADLESS", "1").strip() == "1"
 AUTO_RESPOND = os.getenv("ROOMMATCH_AUTO_RESPOND", "1").strip() == "1"
@@ -78,7 +82,8 @@ TELEGRAM_CHAT_ID = os.getenv("ROOMMATCH_TELEGRAM_CHAT_ID", "").strip()
 DB_PATH = Path("roommatch_seen.sqlite3")
 DEBUG_DIR = Path("debug")
 
-DONE_STATUSES = {"responded", "already_responded", "skipped_city"}
+# (rows saved as "skipped_city" by an older version are deliberately not "done": they get re-checked)
+DONE_STATUSES = {"responded", "already_responded"}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -232,7 +237,7 @@ async def save_debug(page):
 
 
 # --------------------------------------------------------------------------- #
-# Login -> Matching offers -> filters
+# Login
 # --------------------------------------------------------------------------- #
 async def submit_step(page, field, description):
     """Validate a login step: click Next/Volgende (longer wait), else a submit
@@ -278,155 +283,11 @@ async def login(page):
     log.info("Logged in, back on Roommatch: %s", page.url.split("#")[0])
 
 
-ANCESTORS_JS = """el => {
-    const out = [];
-    let n = el;
-    for (let i = 0; i < 10 && n; i++) {
-        let d = (n.tagName || '').toLowerCase();
-        const href = n.getAttribute && n.getAttribute('href');
-        if (href) d += '[href=' + href + ']';
-        out.push(d);
-        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
-    }
-    return out;
-}"""
-
-HREF_JS = """el => {
-    let n = el;
-    for (let i = 0; i < 10 && n; i++) {
-        const href = n.getAttribute && n.getAttribute('href');
-        if (href && !href.startsWith('javascript:') && href !== '#') return href;
-        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
-    }
-    return '';
-}"""
-
-
-async def click_first_visible(locator, timeout=4000):
-    for i in range(await locator.count()):
-        item = locator.nth(i)
-        if await item.is_visible():
-            await item.click(timeout=timeout)
-            return True
-    return False
-
-
-async def ensure_english(page):
-    """The ROOM.nl login lands on the Dutch site; switch the site language to English."""
-    dutch = page.get_by_text(re.compile(r"^\s*Passend\s+aanbod\b", re.IGNORECASE))
-    try:
-        await dutch.first.wait_for(state="attached", timeout=10000)
-    except PlaywrightTimeoutError:
-        log.info("Site already seems to be in English.")
-        return
-    try:
-        opener_re = re.compile(r"^\s*(?:Nederlands|Taal|Language)\s*$", re.IGNORECASE)
-        opened = (
-            await click_first_visible(page.get_by_role("button", name=opener_re))
-            or await click_first_visible(page.get_by_role("link", name=opener_re))
-            or await click_first_visible(page.get_by_text(opener_re))
-        )
-        if not opened:
-            log.info("Language switcher not found; staying on the Dutch site.")
-            return
-        await page.wait_for_timeout(1000)
-        english = re.compile(r"^\s*English\s*$", re.IGNORECASE)
-        if await (
-            click_first_visible(page.get_by_role("button", name=english))
-            if await page.get_by_role("button", name=english).count()
-            else click_first_visible(page.get_by_text(english))
-        ):
-            await settle(page)
-            await page.wait_for_timeout(1500)
-            log.info("Switched the site to English: %s", page.url.split("#")[0])
-        else:
-            log.info("English option not found; staying on the Dutch site.")
-    except Exception as exc:
-        log.info("Could not switch language (%s); continuing.", str(exc).splitlines()[0][:150])
-
-
-async def open_matching_offers(page):
-    """'Passend aanbod' / 'Matching offers' can sit in a collapsed menu, so:
-    1) click a visible match, 2) else open the menu and retry,
-    3) else follow the link's href, 4) else dispatch the click on the hidden element."""
-    matches = page.get_by_text(re.compile(MATCHING_LABEL, re.IGNORECASE))
-    try:
-        await matches.first.wait_for(state="attached", timeout=20000)
-    except PlaywrightTimeoutError:
-        raise RuntimeError("No 'Matching offers / Passend aanbod' element found on the page.")
-
-    async def click_visible():
-        for i in range(await matches.count()):
-            m = matches.nth(i)
-            if await m.is_visible():
-                await m.click(timeout=5000)
-                return True
-        return False
-
-    clicked = await click_visible()
-
-    if not clicked:
-        menu_re = re.compile(r"^\s*(?:menu|open\s+menu|menu\s+openen|navigatie)\s*$", re.IGNORECASE)
-        for locator in (
-            page.get_by_role("button", name=menu_re),
-            page.locator('[aria-label*="menu" i], [title*="menu" i], [class*="hamburger" i], [class*="burger" i]'),
-        ):
-            try:
-                btn = locator.first
-                await btn.wait_for(state="visible", timeout=2000)
-                await btn.click(timeout=3000)
-                log.info("Opened the navigation menu.")
-                await page.wait_for_timeout(1000)
-                if await click_visible():
-                    clicked = True
-                    break
-            except Exception:
-                continue
-
-    if not clicked:
-        first = matches.first
-        try:
-            log.info("Menu item is hidden; ancestors: %s", " > ".join(await first.evaluate(ANCESTORS_JS)))
-            href = await first.evaluate(HREF_JS)
-        except Exception:
-            href = ""
-        if href:
-            target = urljoin(page.url, href)
-            log.info("Following the menu item's link: %s", target)
-            await page.goto(target, wait_until="domcontentloaded", timeout=60000)
-        else:
-            log.info("No link found; dispatching a click on the hidden menu item.")
-            await first.dispatch_event("click")
-
-    log.info("Clicked: Matching offers / Passend aanbod")
-    await settle(page)
-    await page.wait_for_timeout(2000)
-    log.info("Matching offers page: %s", page.url)
-
-
-def build_filtered_url(current_url):
-    """Keep whatever the Matching-offers page already put in the hash
-    (e.g. its own 'matching' parameter), then add our location + direct-offer filters."""
-    base, _, fragment = current_url.partition("#")
-    if not urlparse(base).path.startswith("/en/"):
-        base = EN_LIST_URL  # keep the page in English (listing links + notifications)
-    fragment = fragment[1:] if fragment.startswith("?") else fragment
-    keep = [
-        p for p in fragment.split("&")
-        if p and p.split("=", 1)[0] not in OWN_PARAM_KEYS
-    ]
-    if not any(p.startswith("gesorteerd-op=") for p in keep):
-        keep.insert(0, DEFAULT_SORT)
-    return base + "#?" + "&".join(keep + FILTER_PARAMS)
-
-
-async def apply_filters(page):
-    url = build_filtered_url(page.url)
-    log.info("Applying filters: %s", url)
-    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+async def open_list(page, list_url):
+    """Open the filtered listing page (English) and let the SPA read the filters."""
+    await page.goto(list_url, wait_until="domcontentloaded", timeout=60000)
     await page.reload(wait_until="domcontentloaded", timeout=60000)  # make the SPA re-read the hash
     await settle(page, 25000)
-    return url
 
 
 # --------------------------------------------------------------------------- #
@@ -494,20 +355,6 @@ async def collect_listings(page):
     return list(found.values())
 
 
-async def main_text(page):
-    """Text of the main content only (the site header/footer mentions many cities)."""
-    for selector in ("main", "article", "[role=main]"):
-        loc = page.locator(selector).first
-        try:
-            if await loc.count():
-                txt = await loc.inner_text()
-                if len(txt) > 100:
-                    return txt
-        except Exception:
-            pass
-    return await page.locator("body").inner_text()
-
-
 async def close_popup(page):
     """Close the reminder popup that appears after responding.
     Escape is the primary method (confirmed to work); close buttons are a fallback.
@@ -543,9 +390,7 @@ async def open_from_list(page, item, list_url):
     """Respond only works after opening the listing from the list, so: load the
     filtered Matching-offers list, click the listing, and return the page that
     shows it (a new tab if the site opens one). None if it is no longer listed."""
-    await page.goto(list_url, wait_until="domcontentloaded", timeout=60000)
-    await page.reload(wait_until="domcontentloaded", timeout=60000)
-    await settle(page, 20000)
+    await open_list(page, list_url)
 
     slug = item["url"].rstrip("/").rsplit("/", 1)[-1]
     link = page.locator(f'a[href*="/details/{slug}"]').first
@@ -589,12 +434,6 @@ async def respond_on_listing(page, item, row):
         log.info("Already responded: %s", item["url"])
         return "already_responded", False
 
-    if REQUIRE_CITY:
-        text = await main_text(page)
-        if not CITY_RE.search(text):
-            log.info("Outside Delft/Den Haag, skipped: %s", item["url"])
-            return "skipped_city", False
-
     if not row or not row["notified"]:
         await notify(f"🏠 New matching listing\n{item['title']}\n{item['url']}")
         if AUTO_RESPOND:
@@ -628,35 +467,24 @@ async def respond_on_listing(page, item, row):
     return "responded", True
 
 
-async def diagnose_empty(page, matching_url):
-    """Manual runs only: explain why the filtered list is empty."""
-    async def links(pg):
-        hrefs = await pg.locator("a[href]").evaluate_all("els => els.map(a => a.getAttribute('href') || '')")
-        detail = [h for h in hrefs if "detail" in h.lower()]
-        return len(hrefs), detail
-
-    total, detail = await links(page)
-    log.info("DIAG filtered page %s: %d links, %d contain 'detail': %s",
-             page.url, total, len(detail), detail[:5])
-    await page.goto(matching_url, wait_until="domcontentloaded", timeout=60000)
-    await settle(page, 20000)
-    items = await collect_listings(page)
-    total, detail = await links(page)
-    log.info("DIAG unfiltered Matching offers page %s: %d listing(s) recognised, %d links, "
-             "%d contain 'detail': %s", page.url, len(items), total, len(detail), detail[:5])
-    for it in items[:10]:
-        log.info("DIAG listing: %s | %s", it["title"][:80], it["url"])
+async def diagnose_empty(page):
+    """Manual runs only: explain why the list is empty."""
+    hrefs = await page.locator("a[href]").evaluate_all("els => els.map(a => a.getAttribute('href') || '')")
+    detail = [h for h in hrefs if "detail" in h.lower()]
+    log.info("DIAG page %s: %d links, %d contain 'detail': %s", page.url, len(hrefs), len(detail), detail[:5])
 
 
 async def run(page):
     await login(page)
-    await ensure_english(page)
-    await open_matching_offers(page)
-    matching_url = page.url
-    list_url = await apply_filters(page)
+    log.info("Direct offer only: %s | areas: %d", "yes" if DIRECT_ONLY else "NO", len(LOCATIONS))
+    log.info("Opening list: %s", LIST_URL)
+    await open_list(page, LIST_URL)
+    log.info("List page loaded: %s", page.url)
+    if "/en/" not in urlparse(page.url).path:
+        log.warning("The list page is not the English one; listing titles may be in Dutch.")
 
     items = await collect_listings(page)
-    log.info("%d listing(s) on the filtered Matching offers page.", len(items))
+    log.info("%d listing(s) on the filtered list.", len(items))
 
     if not items:
         # Normal when nothing matches. Nothing is written to the DB here, so an
@@ -666,12 +494,11 @@ async def run(page):
         if os.getenv("ROOMMATCH_DEBUG_EMPTY", "0").strip() == "1":
             await save_debug(page)
             try:
-                await diagnose_empty(page, matching_url)
+                await diagnose_empty(page)
             except Exception:
                 log.exception("Diagnostics failed.")
         return True
 
-    skipped_city = 0
     clicks = 0
     for item in items:
         row = get_offer(item["key"])
@@ -682,7 +509,7 @@ async def run(page):
             log.info("Respond limit reached for this run (%d); the rest waits for the next run.", MAX_RESPONSES)
             break
         try:
-            status, clicked = await process_listing(page, item, row, list_url)
+            status, clicked = await process_listing(page, item, row, LIST_URL)
         except Exception:
             log.exception("Processing failed: %s", item["url"])
             await save_debug(page)
@@ -691,14 +518,7 @@ async def run(page):
         if status:
             attempts = (row["attempts"] if row else 0) + (1 if status == "failed" else 0)
             save_offer(item, status=status, attempts=attempts)
-        if status == "skipped_city":
-            skipped_city += 1
 
-    if skipped_city:
-        await notify(
-            f"ℹ️ {skipped_city} listing(s) on the page were outside Delft/Den Haag and were skipped. "
-            "If that looks wrong, the filters may not have been applied."
-        )
     return True
 
 
