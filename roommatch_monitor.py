@@ -48,6 +48,7 @@ FILTER_PARAMS = [
     "locatie=Den%2BHaag-Regio%2BHaaglanden%252F%2BLeiden",
 ] + (["toekenning=3"] if DIRECT_ONLY else [])
 DEFAULT_SORT = "gesorteerd-op=zoekprofiel"
+EN_LIST_URL = "https://www.roommatch.nl/en/offerings/to-rent"
 OWN_PARAM_KEYS = {"locatie", "toekenning"}
 
 # English / Dutch (/ French for login) labels.
@@ -301,6 +302,49 @@ HREF_JS = """el => {
 }"""
 
 
+async def click_first_visible(locator, timeout=4000):
+    for i in range(await locator.count()):
+        item = locator.nth(i)
+        if await item.is_visible():
+            await item.click(timeout=timeout)
+            return True
+    return False
+
+
+async def ensure_english(page):
+    """The ROOM.nl login lands on the Dutch site; switch the site language to English."""
+    dutch = page.get_by_text(re.compile(r"^\s*Passend\s+aanbod\b", re.IGNORECASE))
+    try:
+        await dutch.first.wait_for(state="attached", timeout=10000)
+    except PlaywrightTimeoutError:
+        log.info("Site already seems to be in English.")
+        return
+    try:
+        opener_re = re.compile(r"^\s*(?:Nederlands|Taal|Language)\s*$", re.IGNORECASE)
+        opened = (
+            await click_first_visible(page.get_by_role("button", name=opener_re))
+            or await click_first_visible(page.get_by_role("link", name=opener_re))
+            or await click_first_visible(page.get_by_text(opener_re))
+        )
+        if not opened:
+            log.info("Language switcher not found; staying on the Dutch site.")
+            return
+        await page.wait_for_timeout(1000)
+        english = re.compile(r"^\s*English\s*$", re.IGNORECASE)
+        if await (
+            click_first_visible(page.get_by_role("button", name=english))
+            if await page.get_by_role("button", name=english).count()
+            else click_first_visible(page.get_by_text(english))
+        ):
+            await settle(page)
+            await page.wait_for_timeout(1500)
+            log.info("Switched the site to English: %s", page.url.split("#")[0])
+        else:
+            log.info("English option not found; staying on the Dutch site.")
+    except Exception as exc:
+        log.info("Could not switch language (%s); continuing.", str(exc).splitlines()[0][:150])
+
+
 async def open_matching_offers(page):
     """'Passend aanbod' / 'Matching offers' can sit in a collapsed menu, so:
     1) click a visible match, 2) else open the menu and retry,
@@ -364,6 +408,8 @@ def build_filtered_url(current_url):
     """Keep whatever the Matching-offers page already put in the hash
     (e.g. its own 'matching' parameter), then add our location + direct-offer filters."""
     base, _, fragment = current_url.partition("#")
+    if not urlparse(base).path.startswith("/en/"):
+        base = EN_LIST_URL  # keep the page in English (listing links + notifications)
     fragment = fragment[1:] if fragment.startswith("?") else fragment
     keep = [
         p for p in fragment.split("&")
@@ -604,6 +650,7 @@ async def diagnose_empty(page, matching_url):
 
 async def run(page):
     await login(page)
+    await ensure_english(page)
     await open_matching_offers(page)
     matching_url = page.url
     list_url = await apply_filters(page)
