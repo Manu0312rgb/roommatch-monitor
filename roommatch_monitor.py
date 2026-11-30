@@ -42,11 +42,11 @@ START_URL = "https://www.roommatch.nl/"
 
 # Filters, kept in the raw (already encoded) form used by the Roommatch URL hash.
 # toekenning=3 -> direct offer ("direct aanbod") only.
+DIRECT_ONLY = os.getenv("ROOMMATCH_DIRECT_ONLY", "1").strip() == "1"
 FILTER_PARAMS = [
     "locatie=Delft-Regio%2BHaaglanden%252F%2BLeiden",
     "locatie=Den%2BHaag-Regio%2BHaaglanden%252F%2BLeiden",
-    "toekenning=3",
-]
+] + (["toekenning=3"] if DIRECT_ONLY else [])
 DEFAULT_SORT = "gesorteerd-op=zoekprofiel"
 OWN_PARAM_KEYS = {"locatie", "toekenning"}
 
@@ -612,6 +612,7 @@ async def main():
         return 2
     init_db()
     log.info("Mode: %s", "AUTO-RESPOND" if AUTO_RESPOND else "DRY RUN (notify only)")
+    log.info("Direct offer only: %s", "yes" if DIRECT_ONLY else "NO (test: all allocation types)")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
