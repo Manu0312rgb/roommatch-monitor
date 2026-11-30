@@ -68,7 +68,6 @@ AUTO_RESPOND = os.getenv("ROOMMATCH_AUTO_RESPOND", "1").strip() == "1"
 MAX_RESPONSES = int(os.getenv("ROOMMATCH_MAX_RESPONSES", "5") or "5")
 MAX_ATTEMPTS = 3            # retries for a listing whose Respond failed
 ALERT_COOLDOWN = 6 * 3600   # seconds between "something is broken" alerts
-EMPTY_RUNS_WARNING = 18     # ~3 h of empty scans at 10 min intervals
 
 EMAIL = os.getenv("ROOMMATCH_EMAIL", "").strip()
 PASSWORD = os.getenv("ROOMMATCH_PASSWORD", "")
@@ -234,6 +233,25 @@ async def save_debug(page):
 # --------------------------------------------------------------------------- #
 # Login -> Matching offers -> filters
 # --------------------------------------------------------------------------- #
+async def submit_step(page, field, description):
+    """Validate a login step: click Next/Volgende (longer wait), else a submit
+    button, else press Enter in the field."""
+    try:
+        await click_label(page, NEXT_LABEL, description, timeout=10000)
+        return
+    except Exception:
+        log.info("'%s' button not found by label; trying a submit button.", description)
+    try:
+        btn = page.locator('button[type="submit"], input[type="submit"]').first
+        await btn.wait_for(state="visible", timeout=3000)
+        await btn.click(timeout=3000)
+        log.info("Clicked: %s (submit button)", description)
+        return
+    except Exception:
+        log.info("No submit button; pressing Enter for '%s'.", description)
+    await field.press("Enter")
+
+
 async def login(page):
     log.info("Opening Roommatch...")
     await page.goto(START_URL, wait_until="domcontentloaded", timeout=30000)
@@ -247,12 +265,12 @@ async def login(page):
         email_input = page.locator('input:not([type="hidden"]):not([type="password"])').first
         await email_input.wait_for(state="visible", timeout=8000)
     await email_input.fill(EMAIL)
-    await click_label(page, NEXT_LABEL, "Next (email)")
+    await submit_step(page, email_input, "Next (email)")
 
     password_input = page.locator('input[type="password"]').first
     await password_input.wait_for(state="visible", timeout=15000)
     await password_input.fill(PASSWORD)
-    await click_label(page, NEXT_LABEL, "Next (password)")
+    await submit_step(page, password_input, "Next (password)")
 
     await page.wait_for_url(re.compile(r"^https://(www\.)?roommatch\.nl/"), timeout=30000)
     await settle(page)
@@ -368,10 +386,10 @@ async def apply_filters(page):
 # --------------------------------------------------------------------------- #
 # Listings
 # --------------------------------------------------------------------------- #
-DETAIL_PATH_RE = re.compile(r"^/(?:en|nl)/[a-z-]+/[a-z-]+/details/[A-Za-z0-9-]+$")
+DETAIL_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9_-]+)*/details?/[^/]+$")
 
 WAIT_FOR_DETAIL_LINKS_JS = """() => Array.from(document.querySelectorAll('a[href]')).some(a => {
-    try { return /\\/details\\/[A-Za-z0-9-]+\\/?$/.test(new URL(a.href, location.href).pathname); }
+    try { return /\\/details?\\/[^/]+\\/?$/.test(new URL(a.href, location.href).pathname); }
     catch (_) { return false; }
 })"""
 
@@ -391,11 +409,20 @@ READ_LINKS_JS = """els => els.map(a => {
 
 
 async def collect_listings(page):
+    # Playwright locators see inside open shadow DOM (document.querySelectorAll does not),
+    # and the site is built from web components.
     try:
-        await page.wait_for_function(WAIT_FOR_DETAIL_LINKS_JS, timeout=30000)
+        await page.locator('a[href*="/detail"]').first.wait_for(state="attached", timeout=45000)
     except Exception:
         pass
-    await page.wait_for_timeout(4000)
+    # Scroll a little so lazily rendered cards appear, then let things settle.
+    for _ in range(4):
+        try:
+            await page.mouse.wheel(0, 3000)
+        except Exception:
+            break
+        await page.wait_for_timeout(700)
+    await page.wait_for_timeout(2500)
 
     raw = await page.locator("a[href]").evaluate_all(READ_LINKS_JS)
     host = urlparse(page.url).netloc
@@ -555,25 +582,47 @@ async def respond_on_listing(page, item, row):
     return "responded", True
 
 
+async def diagnose_empty(page, matching_url):
+    """Manual runs only: explain why the filtered list is empty."""
+    async def links(pg):
+        hrefs = await pg.locator("a[href]").evaluate_all("els => els.map(a => a.getAttribute('href') || '')")
+        detail = [h for h in hrefs if "detail" in h.lower()]
+        return len(hrefs), detail
+
+    total, detail = await links(page)
+    log.info("DIAG filtered page %s: %d links, %d contain 'detail': %s",
+             page.url, total, len(detail), detail[:5])
+    await page.goto(matching_url, wait_until="domcontentloaded", timeout=60000)
+    await settle(page, 20000)
+    items = await collect_listings(page)
+    total, detail = await links(page)
+    log.info("DIAG unfiltered Matching offers page %s: %d listing(s) recognised, %d links, "
+             "%d contain 'detail': %s", page.url, len(items), total, len(detail), detail[:5])
+    for it in items[:10]:
+        log.info("DIAG listing: %s | %s", it["title"][:80], it["url"])
+
+
 async def run(page):
     await login(page)
     await open_matching_offers(page)
+    matching_url = page.url
     list_url = await apply_filters(page)
 
     items = await collect_listings(page)
     log.info("%d listing(s) on the filtered Matching offers page.", len(items))
 
     if not items:
-        await save_debug(page)
-        empty = int(get_meta("empty_runs", "0") or 0) + 1
-        set_meta("empty_runs", empty)
-        if empty == EMPTY_RUNS_WARNING:
-            await alert_once(
-                "ℹ️ No listings on the filtered Matching offers page for ~3 hours. "
-                "Either nothing matches, or the page layout changed (see the debug artifact)."
-            )
+        # Normal when nothing matches. Nothing is written to the DB here, so an
+        # empty scan never creates a commit.
+        body = re.sub(r"\s+", " ", await page.locator("body").inner_text())
+        log.info("No listings. Page text starts with: %s", body[:300])
+        if os.getenv("ROOMMATCH_DEBUG_EMPTY", "0").strip() == "1":
+            await save_debug(page)
+            try:
+                await diagnose_empty(page, matching_url)
+            except Exception:
+                log.exception("Diagnostics failed.")
         return True
-    set_meta("empty_runs", 0)
 
     skipped_city = 0
     clicks = 0
