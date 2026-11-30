@@ -259,9 +259,86 @@ async def login(page):
     log.info("Logged in, back on Roommatch: %s", page.url.split("#")[0])
 
 
+ANCESTORS_JS = """el => {
+    const out = [];
+    let n = el;
+    for (let i = 0; i < 10 && n; i++) {
+        let d = (n.tagName || '').toLowerCase();
+        const href = n.getAttribute && n.getAttribute('href');
+        if (href) d += '[href=' + href + ']';
+        out.push(d);
+        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+    }
+    return out;
+}"""
+
+HREF_JS = """el => {
+    let n = el;
+    for (let i = 0; i < 10 && n; i++) {
+        const href = n.getAttribute && n.getAttribute('href');
+        if (href && !href.startsWith('javascript:') && href !== '#') return href;
+        n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+    }
+    return '';
+}"""
+
+
 async def open_matching_offers(page):
-    await click_label(page, MATCHING_LABEL, "Matching offers / Passend aanbod", timeout=8000)
+    """'Passend aanbod' / 'Matching offers' can sit in a collapsed menu, so:
+    1) click a visible match, 2) else open the menu and retry,
+    3) else follow the link's href, 4) else dispatch the click on the hidden element."""
+    matches = page.get_by_text(re.compile(MATCHING_LABEL, re.IGNORECASE))
+    try:
+        await matches.first.wait_for(state="attached", timeout=20000)
+    except PlaywrightTimeoutError:
+        raise RuntimeError("No 'Matching offers / Passend aanbod' element found on the page.")
+
+    async def click_visible():
+        for i in range(await matches.count()):
+            m = matches.nth(i)
+            if await m.is_visible():
+                await m.click(timeout=5000)
+                return True
+        return False
+
+    clicked = await click_visible()
+
+    if not clicked:
+        menu_re = re.compile(r"^\s*(?:menu|open\s+menu|menu\s+openen|navigatie)\s*$", re.IGNORECASE)
+        for locator in (
+            page.get_by_role("button", name=menu_re),
+            page.locator('[aria-label*="menu" i], [title*="menu" i], [class*="hamburger" i], [class*="burger" i]'),
+        ):
+            try:
+                btn = locator.first
+                await btn.wait_for(state="visible", timeout=2000)
+                await btn.click(timeout=3000)
+                log.info("Opened the navigation menu.")
+                await page.wait_for_timeout(1000)
+                if await click_visible():
+                    clicked = True
+                    break
+            except Exception:
+                continue
+
+    if not clicked:
+        first = matches.first
+        try:
+            log.info("Menu item is hidden; ancestors: %s", " > ".join(await first.evaluate(ANCESTORS_JS)))
+            href = await first.evaluate(HREF_JS)
+        except Exception:
+            href = ""
+        if href:
+            target = urljoin(page.url, href)
+            log.info("Following the menu item's link: %s", target)
+            await page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        else:
+            log.info("No link found; dispatching a click on the hidden menu item.")
+            await first.dispatch_event("click")
+
+    log.info("Clicked: Matching offers / Passend aanbod")
     await settle(page)
+    await page.wait_for_timeout(2000)
     log.info("Matching offers page: %s", page.url)
 
 
