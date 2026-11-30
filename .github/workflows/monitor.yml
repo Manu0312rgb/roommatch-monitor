@@ -9,6 +9,10 @@ on:
         description: "Test run: log in and send listings to Telegram, but do NOT click Respond"
         type: boolean
         default: false
+      direct_only:
+        description: "Direct offer only (untick to test with all offer types; combine with dry_run!)"
+        type: boolean
+        default: true
 
 concurrency:
   group: roommatch-monitor
@@ -58,7 +62,8 @@ jobs:
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
-          ROOMMATCH_MAX_RESPONSES: "5"
+          ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
+          ROOMMATCH_MAX_RESPONSES: "1"
         run: python roommatch_monitor.py
 
       - name: Save state
@@ -69,8 +74,8 @@ jobs:
           git add roommatch_seen.sqlite3
           git diff --cached --quiet || (git commit -m "Update roommatch state" && git push)
 
-      - name: Upload debug files on failure
-        if: failure()
+      - name: Upload debug files
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: debug
