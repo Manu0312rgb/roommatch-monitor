@@ -15,9 +15,9 @@ on:
         type: boolean
         default: true
       loop_minutes:
-        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 5)"
+        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 9)"
         type: string
-        default: "5"
+        default: "9"
       reset_failed:
         description: "One-off: forget listings marked failed so they are retried"
         type: boolean
@@ -86,7 +86,7 @@ jobs:
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_TELEGRAM_BOT_TOKEN: ${{ secrets.ROOMMATCH_TELEGRAM_BOT_TOKEN }}
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
-          ROOMMATCH_POLL_SECONDS: "45"
+          ROOMMATCH_POLL_SECONDS: "30"
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
           ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
