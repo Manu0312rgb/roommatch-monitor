@@ -18,6 +18,10 @@ on:
         description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 5)"
         type: string
         default: "5"
+      reset_failed:
+        description: "One-off: forget listings marked failed so they are retried"
+        type: boolean
+        default: false
       debug_empty:
         description: "Save a screenshot/diagnostics when the list is empty (manual tests only)"
         type: boolean
@@ -63,39 +67,25 @@ jobs:
         if: steps.pw-cache.outputs.cache-hit == 'true'
         run: playwright install-deps chromium
 
-      - name: Restore saved login session
-        uses: actions/cache/restore@v4
-        with:
-          path: roommatch_session.json
-          key: roommatch-session-${{ github.run_id }}   # never matches exactly -> falls back to the newest saved one
-          restore-keys: roommatch-session-
-
       - name: Resolve loop length
         env:
           INPUT_LOOP: ${{ inputs.loop_minutes }}
         run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-5}" >> "$GITHUB_ENV"
 
-      - name: Scan Matching offers (log in only if needed), respond
+      - name: Log in, scan Matching offers, respond
         env:
           ROOMMATCH_EMAIL: ${{ secrets.ROOMMATCH_EMAIL }}
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_TELEGRAM_BOT_TOKEN: ${{ secrets.ROOMMATCH_TELEGRAM_BOT_TOKEN }}
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
-          ROOMMATCH_SESSION_KEY: ${{ secrets.ROOMMATCH_SESSION_KEY }}
           ROOMMATCH_POLL_SECONDS: "45"
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
           ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
+          ROOMMATCH_RESET_FAILED: ${{ inputs.reset_failed == true && '1' || '0' }}
           ROOMMATCH_DEBUG_EMPTY: ${{ inputs.debug_empty == true && '1' || '0' }}
           ROOMMATCH_MAX_RESPONSES: "5"
         run: python roommatch_monitor.py
-
-      - name: Save login session
-        if: always() && hashFiles('roommatch_session.json') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: roommatch_session.json
-          key: roommatch-session-${{ github.run_id }}
 
       - name: Save state
         if: always()
@@ -109,6 +99,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
+
           name: debug
           path: debug/
           if-no-files-found: ignore
