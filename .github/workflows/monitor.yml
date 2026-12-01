@@ -78,7 +78,7 @@ jobs:
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_TELEGRAM_BOT_TOKEN: ${{ secrets.ROOMMATCH_TELEGRAM_BOT_TOKEN }}
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
-          ROOMMATCH_POLL_SECONDS: "45"
+          ROOMMATCH_POLL_SECONDS: "30"
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
           ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
