@@ -103,7 +103,6 @@ jobs:
           path: debug/
           if-no-files-found: ignore
 
-          name: debug
           path: debug/
           if-no-files-found: ignore
 
