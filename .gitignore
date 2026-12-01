@@ -3,3 +3,4 @@ roommatch_profile/
 debug/
 *.log
 __pycache__/
+roommatch_session.json
