@@ -1,6 +1,7 @@
 import asyncio
 import http.cookies
 import http.server
+import json
 import logging
 import socketserver
 import tempfile
@@ -227,12 +228,212 @@ class MockRoommatchServer:
                         )
                         return
 
+                    slug_js = json.dumps(slug)
+                    jump_btn_html = (
+                        '<div style="position:sticky;top:0;">'
+                        '<button id="jump-btn" onclick="jumpOnly()">'
+                        '<span data-testid="icon-wrapper-arrow-down-from-line">'
+                        '<svg data-icon-name="arrow-down-from-line"></svg>'
+                        '</span>Respond</button></div>'
+                    )
                     if state == "already_responded":
                         controls = '<button>Delete response</button>'
                     elif state == "missing_button" or state == "force_missing_while_logged_in":
                         controls = '<p>Closed for responses</p>'
                     elif state == "disabled":
                         controls = '<button disabled>Respond</button>'
+                    elif state == "two_step_reageer_section":
+                        controls = f"""
+                        {jump_btn_html}
+                        <div style="height:1400px">Details spacer</div>
+                        <div id="reageer-section" data-testid="aanbod-reageer-section">
+                          <div data-testid="aanbod-reageer-section-title">Respond</div>
+                          <div data-zds-name="ZdsButton" data-testid="add-reactie-button">
+                            <div><button id="bottom-respond-btn" onclick="doRespond()">Respond</button></div>
+                          </div>
+                        </div>
+                        <div id="popup-host"></div>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                            const sec = document.getElementById('reageer-section');
+                            if (sec) sec.scrollIntoView({{behavior: 'smooth'}});
+                          }}
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('bottom-respond-btn').outerHTML = '<button>Delete response</button>';
+                              document.getElementById('popup-host').innerHTML =
+                                '<div role="dialog" id="reminder-dialog">Reminder <button onclick="deleteResp()">Delete response</button></div>';
+                              window.addEventListener('keydown', (e) => {{
+                                if (e.key === 'Escape') {{
+                                  const d = document.getElementById('reminder-dialog');
+                                  if (d) d.remove();
+                                }}
+                              }});
+                            }});
+                          }}
+                          function deleteResp() {{
+                            document.getElementById('popup-host').innerHTML = '<button>Respond</button>';
+                          }}
+                        </script>
+                        """
+                    elif state == "reageer_disabled_bottom":
+                        controls = f"""
+                        {jump_btn_html}
+                        <div id="reageer-section" data-testid="aanbod-reageer-section">
+                          <div data-testid="aanbod-reageer-section-title">Respond</div>
+                          <div data-zds-name="ZdsButton" data-testid="add-reactie-button">
+                            <div><button disabled>Respond</button></div>
+                          </div>
+                        </div>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                          }}
+                        </script>
+                        """
+                    elif state == "reageer_closed_with_heading":
+                        controls = f"""
+                        {jump_btn_html}
+                        <div id="reageer-section" data-testid="aanbod-reageer-section">
+                          <div data-testid="aanbod-reageer-section-title">Respond</div>
+                          <p>It is no longer possible to respond.</p>
+                        </div>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                          }}
+                        </script>
+                        """
+                    elif state == "delayed_delete_response":
+                        controls = f"""
+                        {jump_btn_html}
+                        <div id="late-host"></div>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                          }}
+                          setTimeout(() => {{
+                            document.getElementById('late-host').innerHTML =
+                              '<div id="reageer-section" data-testid="aanbod-reageer-section">' +
+                              '<div data-testid="aanbod-reageer-section-title">Respond</div>' +
+                              '<button>Delete response</button></div>';
+                          }}, 1200);
+                        </script>
+                        """
+                    elif state == "lazy_mount_reageer_remove_response":
+                        controls = f"""
+                        {jump_btn_html}
+                        <div id="lazy-host"></div>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                            setTimeout(() => {{
+                              document.getElementById('lazy-host').innerHTML =
+                                '<div id="reageer-section" data-testid="aanbod-reageer-section">' +
+                                '<div data-testid="aanbod-reageer-section-title">Respond</div>' +
+                                '<div data-zds-name="ZdsButton" data-testid="add-reactie-button">' +
+                                '<div><button id="lazy-bottom-btn" onclick="doRespond()">Respond</button></div></div></div>';
+                            }}, 150);
+                          }}
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('lazy-bottom-btn').outerHTML = '<button>Remove response</button>';
+                            }});
+                          }}
+                        </script>
+                        """
+                    elif state == "plain_two_buttons_present":
+                        controls = f"""
+                        <button id="plain-top" onclick="jumpOnly()">Respond</button>
+                        <button id="plain-bottom" onclick="doRespond()">Respond</button>
+                        <script>
+                          function jumpOnly() {{
+                            fetch('/api/jump', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }});
+                          }}
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('plain-bottom').outerHTML = '<button>Delete response</button>';
+                            }});
+                          }}
+                        </script>
+                        """
+                    elif state == "plain_two_step_reveal":
+                        controls = f"""
+                        <button id="step1" onclick="showStep2()">Respond</button>
+                        <div id="step2-host"></div>
+                        <script>
+                          function showStep2() {{
+                            document.getElementById('step2-host').innerHTML =
+                              '<button id="step2" onclick="doRespond()">Respond</button>';
+                          }}
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('step2').outerHTML = '<button>Reactie verwijderen</button>';
+                            }});
+                          }}
+                        </script>
+                        """
+                    elif state == "plain_two_step_url_change":
+                        controls = f"""
+                        <div id="step-host"><button id="step1-url" onclick="goStep2()">Respond</button></div>
+                        <script>
+                          function goStep2() {{
+                            history.pushState(null, '', window.location.pathname + '#confirm');
+                            document.getElementById('step-host').innerHTML =
+                              '<button id="step2-url" onclick="doRespond()">Respond</button>';
+                          }}
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('step-host').innerHTML = '<button>Remove response</button>';
+                            }});
+                          }}
+                        </script>
+                        """
                     else:
                         controls = """
                         <div class="modal" style="display:none"><button>Close</button></div>
@@ -277,6 +478,11 @@ class MockRoommatchServer:
                         outer.respond_posts.append(raw)
                     self._send_html(200, '{"ok": true}')
                     return
+                if self.path == "/api/jump":
+                    with outer.lock:
+                        outer.jump_clicks.append(raw)
+                    self._send_html(200, '{"ok": true}')
+                    return
                 self._send_html(404, '{"ok": false}')
 
         class ThreadingTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -292,6 +498,7 @@ class MockRoommatchServer:
             self.requests = []
             self.opened_slugs = []
             self.respond_posts = []
+            self.jump_clicks = []
             self.valid_sessions = set()
             self.session_seq = 0
             self.path_status_queue = {}
@@ -693,6 +900,139 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             rc = await rm.main(["--login-only"])
         self.assertEqual(rc, 0)
         self.assertFalse(db_file.exists())
+
+    async def test_reageer_section_add_reactie_button_clicks_directly_before_slow_notify(self):
+        self.server.listings = [
+            {
+                "slug": "5001-reageer-direct",
+                "title": "Reageer Direct €780",
+                "state": "two_step_reageer_section",
+            }
+        ]
+        order = []
+
+        async def slow_notify(msg):
+            if "New matching listing" in msg:
+                await asyncio.sleep(0.5)
+                order.append(("notify_new", len(self.server.respond_posts)))
+            elif "Responded:" in msg:
+                order.append(("notify_done", len(self.server.respond_posts)))
+            return True
+
+        with mock.patch.object(rm, "notify", side_effect=slow_notify):
+            async with rm.async_playwright() as pw:
+                browser = await rm.launch_browser(pw)
+                try:
+                    ok = await rm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(self.server.jump_clicks, [])
+        self.assertEqual(order[0], ("notify_new", 1))
+        self.assertEqual(order[1], ("notify_done", 1))
+        self.assertEqual(len(self.server.respond_posts), 1)
+        self.assertIn("5001-reageer-direct", self.server.respond_posts[0])
+
+        url = f"http://127.0.0.1:{self.server.port}/en/offerings/to-rent/details/5001-reageer-direct"
+        key = rm.hashlib.sha256(url.encode()).hexdigest()
+        self.assertEqual(rm.get_offer(key)["status"], "responded")
+
+    async def test_reageer_section_disabled_closed_heading_and_delayed_delete_response(self):
+        self.server.listings = [
+            {
+                "slug": "5002-reageer-disabled",
+                "title": "Disabled Bottom",
+                "state": "reageer_disabled_bottom",
+            },
+            {
+                "slug": "5003-reageer-closed",
+                "title": "Closed Heading",
+                "state": "reageer_closed_with_heading",
+            },
+            {
+                "slug": "5004-delayed-delete",
+                "title": "Delayed Delete",
+                "state": "delayed_delete_response",
+            },
+        ]
+
+        with mock.patch.object(rm, "notify", new=mock.AsyncMock(return_value=True)):
+            async with rm.async_playwright() as pw:
+                browser = await rm.launch_browser(pw)
+                try:
+                    ok = await rm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(self.server.respond_posts, [])
+        self.assertEqual(self.server.jump_clicks, [])
+
+        base_detail = f"http://127.0.0.1:{self.server.port}/en/offerings/to-rent/details"
+        dis_key = rm.hashlib.sha256(f"{base_detail}/5002-reageer-disabled".encode()).hexdigest()
+        cls_key = rm.hashlib.sha256(f"{base_detail}/5003-reageer-closed".encode()).hexdigest()
+        del_key = rm.hashlib.sha256(f"{base_detail}/5004-delayed-delete".encode()).hexdigest()
+        self.assertEqual(rm.get_offer(dis_key)["status"], "failed")
+        self.assertEqual(rm.get_offer(dis_key)["attempts"], 1)
+        self.assertEqual(rm.get_offer(cls_key)["status"], "failed")
+        self.assertEqual(rm.get_offer(cls_key)["attempts"], 1)
+        self.assertEqual(rm.get_offer(del_key)["status"], "already_responded")
+        self.assertEqual(rm.get_offer(del_key)["attempts"], 0)
+
+        meta_texts = [p.read_text(encoding="utf-8") for p in rm.DEBUG_DIR.glob("*.meta.txt")]
+        self.assertTrue(any("reason=respond_disabled" in txt and "5002-reageer-disabled" in txt for txt in meta_texts))
+        self.assertTrue(any("reason=no_respond_button" in txt and "5003-reageer-closed" in txt for txt in meta_texts))
+
+    async def test_lazy_mounted_reageer_section_and_plain_two_button_fallbacks(self):
+        self.server.listings = [
+            {
+                "slug": "5005-lazy-remove",
+                "title": "Lazy Remove",
+                "state": "lazy_mount_reageer_remove_response",
+            },
+            {
+                "slug": "5006-plain-two",
+                "title": "Plain Two",
+                "state": "plain_two_buttons_present",
+            },
+            {
+                "slug": "5007-plain-reveal",
+                "title": "Plain Reveal",
+                "state": "plain_two_step_reveal",
+            },
+            {
+                "slug": "5008-plain-url",
+                "title": "Plain URL",
+                "state": "plain_two_step_url_change",
+            },
+        ]
+
+        with mock.patch.object(rm, "notify", new=mock.AsyncMock(return_value=True)):
+            async with rm.async_playwright() as pw:
+                browser = await rm.launch_browser(pw)
+                try:
+                    ok = await rm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(len(self.server.respond_posts), 4)
+        joined_posts = "\n".join(self.server.respond_posts)
+        base_detail = f"http://127.0.0.1:{self.server.port}/en/offerings/to-rent/details"
+        for slug in (
+            "5005-lazy-remove",
+            "5006-plain-two",
+            "5007-plain-reveal",
+            "5008-plain-url",
+        ):
+            self.assertIn(slug, joined_posts)
+            key = rm.hashlib.sha256(f"{base_detail}/{slug}".encode()).hexdigest()
+            self.assertEqual(rm.get_offer(key)["status"], "responded")
+
+        joined_jumps = "\n".join(self.server.jump_clicks)
+        self.assertIn("5005-lazy-remove", joined_jumps)
+        self.assertNotIn("5006-plain-two", joined_jumps)
 
 
 if __name__ == "__main__":

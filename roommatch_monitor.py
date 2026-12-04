@@ -90,9 +90,19 @@ ROOM_LOGIN_LABEL = r"(?:log\s*in|inloggen|se\s+connecter).*(?:via|met|avec)\s*RO
 NEXT_LABEL = r"^(?:next|suivant|volgende|continue|doorgaan|log\s*in|inloggen|sign\s*in|aanmelden|se\s+connecter)$"
 LOGGED_IN_LABEL = r"^(?:log\s*out|uitloggen|sign\s*out|se\s+d[eé]connecter|my\s+account|mijn\s+account|my\s+profile|mijn\s+profiel)$"
 RESPOND_LABEL = r"^\s*(?:respond|reageer)\s*$"
-DELETE_LABEL = r"^\s*(?:delete\s+response|verwijder\s+reactie)\s*$"
+DELETE_LABEL = r"^\s*(?:(?:delete|remove)\s+response|verwijder\s+reactie|reactie\s+verwijderen)\s*$"
 CLOSE_LABEL = r"^\s*(?:close|sluiten|sluit|ok|okay|got\s*it|begrepen|understood|×|x)\s*$"
 COOKIE_DISMISS_LABEL = r"^(?:accept\s+all|alle\s+cookies\s+accepteren|alles\s+accepteren|accepteren|accept|akkoord|alleen\s+noodzakelijk|reject\s+all)$"
+REAGEER_SECTION_SELECTOR = '#reageer-section, [data-testid="aanbod-reageer-section"]'
+ADD_REACTIE_BUTTON_SELECTOR = (
+    'button[data-testid="add-reactie-button"], '
+    'a[data-testid="add-reactie-button"], '
+    '[role="button"][data-testid="add-reactie-button"], '
+    '[data-testid="add-reactie-button"] button, '
+    '[data-testid="add-reactie-button"] a, '
+    '[data-testid="add-reactie-button"] [role="button"]'
+)
+JUMP_TO_RESPOND_ICON_SELECTOR = '[data-icon-name*="arrow-down" i], [data-testid*="arrow-down" i]'
 EMPTY_LIST_RE = re.compile(
     r"\b(?:0\s+(?:results?|offerings?|dwellings?|woningen|resultaten)|"
     r"no\s+(?:results?|offerings?|dwellings?|matching\s+offers?)|"
@@ -1020,12 +1030,103 @@ async def _notify_new_listing_once(item, row, save_notified=True):
             save_offer(item, notified=1)
 
 
-async def respond_on_listing(page, item, row):
-    respond_btn = visible(page, interactive_locator(page, RESPOND_LABEL)).first
-    respond_any = visible(page, action_locator(page, RESPOND_LABEL)).first
-    delete_any = visible(page, action_locator(page, DELETE_LABEL)).first
+async def _is_element_disabled(locator):
     try:
-        await respond_any.or_(delete_any).first.wait_for(state="visible", timeout=20000)
+        if await locator.is_disabled():
+            return True
+    except Exception:
+        pass
+    try:
+        return (await locator.get_attribute("aria-disabled") or "").lower() == "true"
+    except Exception:
+        return False
+
+
+def _respond_locators(page):
+    reageer_section = page.locator(REAGEER_SECTION_SELECTOR)
+    respond_inter = interactive_locator(page, RESPOND_LABEL)
+    jump_icon = page.locator(JUMP_TO_RESPOND_ICON_SELECTOR)
+    return {
+        "reageer_section_vis": visible(page, reageer_section).first,
+        "add_reactie_btn": visible(page, page.locator(ADD_REACTIE_BUTTON_SELECTOR)).first,
+        "section_respond": visible(page, interactive_locator(reageer_section, RESPOND_LABEL)).first,
+        "all_respond": visible(page, respond_inter),
+        "jump_respond": visible(page, respond_inter.filter(has=jump_icon)),
+        "non_jump_respond": visible(page, respond_inter.filter(has_not=jump_icon)),
+        "delete_any": visible(page, action_locator(page, DELETE_LABEL)).first,
+    }
+
+
+async def _pick_respond_target(locs):
+    if await locs["add_reactie_btn"].is_visible():
+        return locs["add_reactie_btn"], "add_reactie"
+    if await locs["section_respond"].is_visible():
+        return locs["section_respond"], "reageer_section"
+    if await locs["reageer_section_vis"].is_visible():
+        return None, "section_without_button"
+    non_jump_count = await locs["non_jump_respond"].count()
+    if non_jump_count >= 2:
+        return locs["non_jump_respond"].last, "fallback_last"
+    if non_jump_count == 1:
+        return locs["non_jump_respond"].first, "fallback_single"
+    if await locs["jump_respond"].first.is_visible():
+        return locs["jump_respond"].first, "jump_only"
+    return None, "none"
+
+
+async def _wait_for_second_step_respond(page, locs, before_url, before_non_jump_count, timeout_s=2.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if await locs["delete_any"].is_visible():
+            return None, None
+        if await locs["add_reactie_btn"].is_visible():
+            return locs["add_reactie_btn"], "add_reactie"
+        if await locs["section_respond"].is_visible():
+            return locs["section_respond"], "reageer_section"
+        if await locs["non_jump_respond"].count() > before_non_jump_count:
+            return locs["non_jump_respond"].last, "second_respond"
+        if page.url != before_url:
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+            await settle(page, timeout=3000)
+            ready = (
+                locs["delete_any"]
+                .or_(locs["add_reactie_btn"])
+                .or_(locs["section_respond"])
+                .or_(locs["non_jump_respond"].first)
+            ).first
+            try:
+                await ready.wait_for(state="visible", timeout=3000)
+            except PlaywrightTimeoutError:
+                pass
+            if await locs["delete_any"].is_visible():
+                return None, None
+            el, kind = await _pick_respond_target(locs)
+            if el is not None and kind not in ("none", "section_without_button", "jump_only"):
+                return el, f"url_change_{kind}"
+            return None, None
+        await asyncio.sleep(0.1)
+    return None, None
+
+
+async def respond_on_listing(page, item, row):
+    locs = _respond_locators(page)
+    delete_any = locs["delete_any"]
+    actionable_ready = (
+        delete_any
+        .or_(locs["add_reactie_btn"])
+        .or_(locs["section_respond"])
+        .or_(locs["non_jump_respond"].first)
+    ).first
+    initial_ready = (
+        actionable_ready
+        .or_(locs["all_respond"].first)
+        .or_(locs["reageer_section_vis"])
+    ).first
+    try:
+        await initial_ready.wait_for(state="visible", timeout=20000)
     except PlaywrightTimeoutError:
         pass
 
@@ -1033,8 +1134,31 @@ async def respond_on_listing(page, item, row):
         log.info("Already responded: %s", item["url"])
         return "already_responded", False
 
-    respond_el = respond_btn if await respond_btn.is_visible() else respond_any
-    if not await respond_el.is_visible():
+    respond_el, target_kind = await _pick_respond_target(locs)
+
+    if target_kind == "jump_only":
+        try:
+            await actionable_ready.or_(locs["reageer_section_vis"]).first.wait_for(state="visible", timeout=2500)
+        except PlaywrightTimeoutError:
+            pass
+        if await delete_any.is_visible():
+            log.info("Already responded: %s", item["url"])
+            return "already_responded", False
+        respond_el, target_kind = await _pick_respond_target(locs)
+
+    if target_kind == "section_without_button":
+        try:
+            await delete_any.or_(locs["add_reactie_btn"]).or_(locs["section_respond"]).first.wait_for(
+                state="visible", timeout=2500
+            )
+        except PlaywrightTimeoutError:
+            pass
+        if await delete_any.is_visible():
+            log.info("Already responded: %s", item["url"])
+            return "already_responded", False
+        respond_el, target_kind = await _pick_respond_target(locs)
+
+    if respond_el is None or not await respond_el.is_visible():
         if await is_logged_out(page, timeout=2000):
             log.warning("Session logged out on listing page: %s", item["url"])
             return "logged_out", False
@@ -1051,25 +1175,68 @@ async def respond_on_listing(page, item, row):
         await _notify_new_listing_once(item, row, save_notified=False)
         return None, False  # dry run: nothing recorded, will be handled by a real run
 
-    is_disabled = False
-    try:
-        is_disabled = await respond_el.is_disabled()
-    except Exception:
-        pass
-    if not is_disabled:
+    if target_kind == "jump_only":
+        if await _is_element_disabled(respond_el):
+            await _notify_new_listing_once(item, row)
+            await save_debug(page, reason="respond_disabled")
+            await notify(f"⚠️ Respond button is disabled (not eligible or response limit reached):\n{item['url']}")
+            return "failed", False
+        await respond_el.click(timeout=8000)
+        log.info("Clicked jump-to-Respond button: %s", item["url"])
         try:
-            is_disabled = (await respond_el.get_attribute("aria-disabled") or "").lower() == "true"
-        except Exception:
+            await actionable_ready.wait_for(state="visible", timeout=8000)
+        except PlaywrightTimeoutError:
             pass
-    if is_disabled:
+        if await delete_any.is_visible():
+            await _notify_new_listing_once(item, row)
+            await close_popup(page)
+            await notify(f"✅ Responded: {item['title']}\n{item['url']}")
+            return "responded", True
+        respond_el, target_kind = await _pick_respond_target(locs)
+        if (
+            target_kind in ("none", "section_without_button", "jump_only")
+            or respond_el is None
+            or not await respond_el.is_visible()
+        ):
+            if await is_logged_out(page, timeout=2000):
+                log.warning("Session logged out on listing page: %s", item["url"])
+                return "logged_out", False
+            await _notify_new_listing_once(item, row)
+            await save_debug(page, reason="no_respond_button")
+            await notify(f"⚠️ No Respond button found (closed, not eligible, or layout changed):\n{item['url']}")
+            return "failed", False
+
+    if await _is_element_disabled(respond_el):
         await _notify_new_listing_once(item, row)
         await save_debug(page, reason="respond_disabled")
         await notify(f"⚠️ Respond button is disabled (not eligible or response limit reached):\n{item['url']}")
         return "failed", False
 
+    before_url = page.url
+    before_non_jump_count = (
+        await locs["non_jump_respond"].count()
+        if target_kind in ("fallback_single", "fallback_last")
+        else 0
+    )
     # Click Respond before waiting on Telegram HTTP so direct offers are submitted immediately.
     await respond_el.click(timeout=8000)
-    log.info("Clicked Respond: %s", item["url"])
+    log.info("Clicked Respond (%s): %s", target_kind, item["url"])
+
+    if target_kind in ("fallback_single", "fallback_last"):
+        second_el, second_kind = await _wait_for_second_step_respond(
+            page, locs, before_url, before_non_jump_count, timeout_s=2.0
+        )
+        if second_el is not None:
+            if await _is_element_disabled(second_el):
+                await _notify_new_listing_once(item, row)
+                await save_debug(page, reason="respond_disabled")
+                await notify(
+                    f"⚠️ Respond button is disabled (not eligible or response limit reached):\n{item['url']}"
+                )
+                return "failed", False
+            await second_el.click(timeout=8000)
+            log.info("Clicked second-step Respond (%s): %s", second_kind, item["url"])
+
     await _notify_new_listing_once(item, row)
     await close_popup(page)
 
