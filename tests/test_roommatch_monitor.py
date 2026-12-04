@@ -56,7 +56,6 @@ class MockRoommatchServer:
 
             def do_GET(self):
                 path = self.path.split("?", 1)[0]
-                query = self.path.split("?", 1)[1] if "?" in self.path else ""
                 with outer.lock:
                     outer.requests.append((self.command, self.path, self.headers.get("Host", "")))
                     status_override = outer.path_status_queue.get(path)
@@ -428,7 +427,6 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             {"slug": "2001-fast-offer", "title": "Fast Offer", "state": "can_respond"}
         ]
         order = []
-        orig_do_respond_notify = None
 
         async def slow_notify(msg):
             if "New matching listing" in msg:

@@ -509,6 +509,11 @@ def _is_oauth_callback_url(url):
     return bool(re.search(r"(?:[?&#](?:code|access_token|id_token|error)=|/callback(?:/|\?|$))", url or "", re.I))
 
 
+def _norm_host(netloc):
+    """Lower-cased host[:port] without a leading 'www.' (roommatch.nl == www.roommatch.nl)."""
+    return (netloc or "").lower().removeprefix("www.")
+
+
 def url_has_filters(url, base_list_url=None, direct_only=None, require_english=False):
     if not url:
         return False
@@ -516,7 +521,7 @@ def url_has_filters(url, base_list_url=None, direct_only=None, require_english=F
     direct = DIRECT_ONLY if direct_only is None else direct_only
     parsed = urlparse(url)
     base_parsed = urlparse(base)
-    if parsed.netloc and base_parsed.netloc and parsed.netloc != base_parsed.netloc:
+    if parsed.netloc and base_parsed.netloc and _norm_host(parsed.netloc) != _norm_host(base_parsed.netloc):
         return False
     base_path = base_parsed.path.rstrip("/")
     path = parsed.path.rstrip("/")
@@ -855,7 +860,7 @@ async def collect_listings(page, settled=True):
             continue
         full = urljoin(page.url.split("#")[0], href)
         parsed = urlparse(full)
-        if parsed.netloc and parsed.netloc != host:
+        if parsed.netloc and _norm_host(parsed.netloc) != _norm_host(host):
             continue
         clean_path = parsed.path.rstrip("/")
         if not DETAIL_PATH_RE.fullmatch(clean_path):
@@ -1033,6 +1038,10 @@ async def respond_on_listing(page, item, row):
         if await is_logged_out(page, timeout=2000):
             log.warning("Session logged out on listing page: %s", item["url"])
             return "logged_out", False
+        if not AUTO_RESPOND:
+            log.warning("Dry run: no Respond button found on %s", item["url"])
+            await _notify_new_listing_once(item, row, save_notified=False)
+            return None, False  # dry run: nothing recorded
         await _notify_new_listing_once(item, row)
         await save_debug(page, reason="no_respond_button")
         await notify(f"⚠️ No Respond button found (closed, not eligible, or layout changed):\n{item['url']}")
@@ -1261,7 +1270,11 @@ async def run(browser, saved_session=None):
                             await page.close()
                     except Exception:
                         pass
-                    page = await create_page(context)
+                    try:
+                        page = await create_page(context)
+                    except Exception:
+                        log.warning("Could not open a new page in the current context; will recreate the context.")
+                        need_login = True
 
                 log.exception(
                     "Scan %d failed (%d/%d in a row); %s.",
