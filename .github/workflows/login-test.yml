@@ -1,4 +1,3 @@
-
 name: Roommatch login test
 
 on:
@@ -11,21 +10,64 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
 
-      - name: Install Playwright
+      - run: pip install -r requirements.txt
+
+      - name: Get Playwright version
+        id: pw-version
+        run: echo "version=$(pip show playwright | grep ^Version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browser
+        id: pw-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+
+      - name: Install Chromium headless shell (cache miss only)
+        if: steps.pw-cache.outputs.cache-hit != 'true'
         run: |
-          pip install playwright
-          playwright install --with-deps chromium
+          for attempt in 1 2; do
+            if playwright install --only-shell chromium; then exit 0; fi
+            echo "playwright install attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not download Playwright Chromium; runtime will fall back to system Chrome"
+
+      - name: Install Chromium system libraries (only if needed)
+        run: |
+          smoke_test() {
+            python -c '
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              p.chromium.launch(headless=True).close()
+          '
+          }
+          if smoke_test 2>/dev/null; then
+            echo "Playwright Chromium launches cleanly; skipping install-deps."
+            exit 0
+          fi
+          echo "Chromium smoke test failed; installing system libraries..."
+          for attempt in 1 2; do
+            if DEBIAN_FRONTEND=noninteractive timeout 90 playwright install-deps chromium; then
+              if smoke_test; then exit 0; fi
+            fi
+            echo "install-deps attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not install system libraries after 2 attempts; runtime will fall back to system Chrome"
+          exit 0
 
       - name: Test Roommatch login
         env:
           ROOMMATCH_EMAIL: ${{ secrets.ROOMMATCH_EMAIL }}
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_HEADLESS: "1"
-        run: python roommatch_login_test.py
+        run: python roommatch_monitor.py --login-only

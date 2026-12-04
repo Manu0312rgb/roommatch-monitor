@@ -1,6 +1,6 @@
 name: Roommatch monitor
 
-# Triggered every 5 minutes by an external cron service calling the workflow_dispatch API
+# Triggered every 10 minutes by an external cron service calling the workflow_dispatch API
 # (POST /repos/<owner>/<repo>/actions/workflows/monitor.yml/dispatches with {"ref":"main"}).
 # Inputs not sent by that call fall back to the defaults below.
 on:
@@ -39,9 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -54,31 +54,49 @@ jobs:
 
       - name: Cache Playwright browser
         id: pw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+          key: playwright-shell-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
 
-      - name: Install Chromium browser (cache miss only)
+      - name: Install Chromium headless shell (cache miss only)
         if: steps.pw-cache.outputs.cache-hit != 'true'
-        run: playwright install chromium
-
-      # apt mirrors time out now and then: retry, cap each attempt, and carry on if it still fails
-      # (the libraries are usually already there; if not, the scan step fails with a clear error).
-      - name: Install Chromium system libraries (with retries)
         run: |
-          for attempt in 1 2 3; do
-            if timeout 120 playwright install-deps chromium; then exit 0; fi
-            echo "install-deps attempt $attempt failed; retrying in 15s"
-            sleep 15
+          for attempt in 1 2; do
+            if playwright install --only-shell chromium; then exit 0; fi
+            echo "playwright install attempt $attempt failed; retrying in 10s"
+            sleep 10
           done
-          echo "::warning::Could not install system libraries after 3 attempts; trying to run anyway"
+          echo "::warning::Could not download Playwright Chromium; runtime will fall back to system Chrome"
+
+      - name: Install Chromium system libraries (only if needed)
+        run: |
+          smoke_test() {
+            python -c '
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              p.chromium.launch(headless=True).close()
+          '
+          }
+          if smoke_test 2>/dev/null; then
+            echo "Playwright Chromium launches cleanly; skipping install-deps."
+            exit 0
+          fi
+          echo "Chromium smoke test failed; installing system libraries..."
+          for attempt in 1 2; do
+            if DEBIAN_FRONTEND=noninteractive timeout 90 playwright install-deps chromium; then
+              if smoke_test; then exit 0; fi
+            fi
+            echo "install-deps attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not install system libraries after 2 attempts; runtime will fall back to system Chrome"
           exit 0
 
       - name: Resolve loop length
         env:
           INPUT_LOOP: ${{ inputs.loop_minutes }}
-        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-5}" >> "$GITHUB_ENV"
+        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-9}" >> "$GITHUB_ENV"
 
       - name: Log in, scan Matching offers, respond
         env:
@@ -101,11 +119,26 @@ jobs:
           git config user.name "roommatch-bot"
           git config user.email "roommatch-bot@users.noreply.github.com"
           git add roommatch_seen.sqlite3
-          git diff --cached --quiet || (git commit -m "Update roommatch state" && git pull --rebase -q && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "Update roommatch state"
+            for attempt in 1 2 3; do
+              if git pull --rebase -q && git push; then exit 0; fi
+              echo "git push attempt $attempt failed; retrying in 5s"
+              sleep 5
+            done
+            exit 1
+          fi
+
+      - name: Attach log to debug artifacts
+        if: always()
+        run: |
+          if [ -d debug ] && [ -n "$(ls -A debug 2>/dev/null)" ] && [ -f roommatch_monitor.log ]; then
+            cp roommatch_monitor.log debug/roommatch_monitor.log
+          fi
 
       - name: Upload debug files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: debug
           path: debug/

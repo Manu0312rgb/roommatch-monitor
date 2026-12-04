@@ -1,3 +1,2 @@
 playwright>=1.45
-plyer
 cryptography
