@@ -30,7 +30,8 @@ Environment variables:
   ROOMMATCH_HEADLESS       "1" (default) headless, "0" to watch it locally
   ROOMMATCH_LOOP_MINUTES   "0" (default) = one scan then exit. N > 0 = keep the browser
                            open for N minutes: stay logged in and just refresh the list
-  ROOMMATCH_POLL_SECONDS   pause between two refreshes in loop mode (default 45, min 15)
+  ROOMMATCH_POLL_SECONDS   pause between two refreshes in loop mode (default 17, min 15)
+  ROOMMATCH_POLL_JITTER_SECONDS  random +/- jitter added to poll interval (default 2)
   ROOMMATCH_MAX_CONSECUTIVE_FAILURES  loop mode retries before failing (default 5)
   ROOMMATCH_RESET_FAILED   "1" = at start, forget listings marked failed so they are retried (one-off)
   ROOMMATCH_REUSE_SESSION  "0" (default) log in at the start of every run; "1" reuse the saved session
@@ -48,6 +49,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import sys
@@ -114,7 +116,21 @@ HEADLESS = os.getenv("ROOMMATCH_HEADLESS", "1").strip() == "1"
 AUTO_RESPOND = os.getenv("ROOMMATCH_AUTO_RESPOND", "1").strip() == "1"
 MAX_RESPONSES = max(1, int(os.getenv("ROOMMATCH_MAX_RESPONSES", "5").strip() or "5"))
 LOOP_MINUTES = max(0.0, float(os.getenv("ROOMMATCH_LOOP_MINUTES", "0").strip() or "0"))
-POLL_SECONDS = max(15, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "45").strip() or "45")))
+POLL_SECONDS = max(15, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "17").strip() or "17")))
+POLL_JITTER_SECONDS = max(
+    0.0, float(os.getenv("ROOMMATCH_POLL_JITTER_SECONDS", "2").strip() or "2")
+)
+
+
+def _next_poll_interval():
+    """Target spacing (seconds) between consecutive scan starts, with symmetric jitter."""
+    base = float(POLL_SECONDS)
+    if POLL_JITTER_SECONDS <= 0:
+        return base
+    jitter = min(float(POLL_JITTER_SECONDS), base)
+    return base + random.uniform(-jitter, jitter)
+
+
 MAX_CONSECUTIVE_FAILURES = max(
     1, int(os.getenv("ROOMMATCH_MAX_CONSECUTIVE_FAILURES", "5").strip() or "5")
 )  # loop mode: give up (and let the supervisor restart us) after this many
@@ -369,7 +385,7 @@ async def settle(page, timeout=10000):
         return False
 
 
-async def dismiss_cookie_banner(page):
+async def dismiss_cookie_banner(page, timeout=800):
     """Best-effort dismiss of cookie consent banners so they don't cover buttons."""
     try:
         containers = page.locator(
@@ -381,7 +397,10 @@ async def dismiss_cookie_banner(page):
             page,
             containers.get_by_role("button", name=regex).or_(containers.get_by_role("link", name=regex)),
         ).first
-        await btn.wait_for(state="visible", timeout=800)
+        if timeout > 0:
+            await btn.wait_for(state="visible", timeout=timeout)
+        elif not await btn.is_visible():
+            return
         await btn.click(timeout=1500)
         log.info("Dismissed cookie banner.")
         await page.wait_for_timeout(300)
@@ -560,10 +579,16 @@ def _check_response_status(resp, action_desc):
 
 async def is_logged_out(page, timeout=2500):
     """True when the header shows a visible 'Log in' button/link."""
-    locator = visible(page, interactive_locator(page, LOGIN_LABEL)).first
+    login_loc = visible(page, interactive_locator(page, LOGIN_LABEL)).first
+    if timeout <= 0:
+        try:
+            return await login_loc.is_visible()
+        except Exception:
+            return False
+    logged_in_loc = visible(page, interactive_locator(page, LOGGED_IN_LABEL)).first
     try:
-        await locator.wait_for(state="visible", timeout=timeout)
-        return True
+        await login_loc.or_(logged_in_loc).first.wait_for(state="visible", timeout=timeout)
+        return await login_loc.is_visible()
     except Exception:
         return False
 
@@ -777,7 +802,7 @@ async def open_list(page, list_url, refresh_only=False):
         _check_response_status(resp, "reloading list for hash filters")
 
     settled = await settle(page, timeout=10000)
-    await dismiss_cookie_banner(page)
+    await dismiss_cookie_banner(page, timeout=0 if (refresh_only and settled) else 800)
 
     if not url_has_filters(page.url, require_english=False):
         log.warning("Filters missing from URL (%s); re-applying list URL.", page.url)
@@ -845,21 +870,24 @@ async def collect_listings(page, settled=True):
         # Scroll a little so lazily rendered cards appear, stopping early if nothing new loads.
         prev_count = count
         stagnant = 0
+        loaded_more = False
         for _ in range(3):
             try:
                 await page.mouse.wheel(0, 3000)
             except Exception:
                 break
-            await page.wait_for_timeout(400)
+            await page.wait_for_timeout(300)
             new_count = await detail_links.count()
             if new_count > prev_count:
                 prev_count = new_count
                 stagnant = 0
+                loaded_more = True
             else:
                 stagnant += 1
                 if stagnant >= 2:
                     break
-        await page.wait_for_timeout(800)
+        if loaded_more:
+            await page.wait_for_timeout(800)
 
     raw = await page.locator("a[href]").evaluate_all(READ_LINKS_JS)
     host = urlparse(page.url).netloc
@@ -1279,7 +1307,8 @@ async def scan_once(page, context, fresh_login=False, refresh_only=False, debug_
     else:
         log.info("%s list: %s", "Refreshing" if refresh_only else "Opening", LIST_URL)
         settled = await open_list(page, LIST_URL, refresh_only=refresh_only)
-        if await is_logged_out(page, timeout=2500):
+        auth_timeout = 500 if (refresh_only and settled) else 2500
+        if await is_logged_out(page, timeout=auth_timeout):
             log.info("Logged out (session expired): requesting clean re-login.")
             return "relogin"
 
@@ -1356,11 +1385,16 @@ async def scan_once(page, context, fresh_login=False, refresh_only=False, debug_
 
 
 async def run(browser, saved_session=None):
+    poll_desc = (
+        f"{POLL_SECONDS}±{POLL_JITTER_SECONDS:g}s"
+        if POLL_JITTER_SECONDS > 0
+        else f"{POLL_SECONDS}s"
+    )
     log.info(
         "Direct offer only: %s | areas: %d | %s",
         "yes" if DIRECT_ONLY else "NO",
         len(LOCATIONS),
-        f"loop {LOOP_MINUTES:g} min, refresh every {POLL_SECONDS}s" if LOOP_MINUTES > 0 else "single scan",
+        f"loop {LOOP_MINUTES:g} min, refresh every {poll_desc}" if LOOP_MINUTES > 0 else "single scan",
     )
     debug_empty_env = os.getenv("ROOMMATCH_DEBUG_EMPTY", "0").strip() == "1"
     deadline = time.monotonic() + LOOP_MINUTES * 60
@@ -1459,8 +1493,9 @@ async def run(browser, saved_session=None):
                 await asyncio.sleep(pause)
                 continue
 
-            # POLL_SECONDS is the spacing between scan STARTS, so the pause shrinks by the time the scan took.
-            pause = max(5.0, POLL_SECONDS - (time.monotonic() - started))
+            # POLL_SECONDS (± POLL_JITTER_SECONDS) is the spacing between scan STARTS,
+            # so the pause shrinks by the time the scan took.
+            pause = max(5.0, _next_poll_interval() - (time.monotonic() - started))
             if LOOP_MINUTES <= 0 or time.monotonic() + pause + SCAN_MARGIN_SECONDS >= deadline:
                 return True
             await asyncio.sleep(pause)

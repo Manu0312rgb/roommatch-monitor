@@ -549,6 +549,7 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(rm, "HEADLESS", True),
             mock.patch.object(rm, "LOOP_MINUTES", 0.0),
             mock.patch.object(rm, "POLL_SECONDS", 1),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 0.0),
             mock.patch.object(rm, "SCAN_MARGIN_SECONDS", 0.0),
             mock.patch.object(rm, "MAX_CONSECUTIVE_FAILURES", 5),
             mock.patch.object(rm, "USE_SESSION", False),
@@ -1033,6 +1034,88 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         joined_jumps = "\n".join(self.server.jump_clicks)
         self.assertIn("5005-lazy-remove", joined_jumps)
         self.assertNotIn("5006-plain-two", joined_jumps)
+
+    async def test_poll_interval_jitter_bounds_and_zero_jitter(self):
+        with (
+            mock.patch.object(rm, "POLL_SECONDS", 17),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 0.0),
+        ):
+            self.assertEqual(rm._next_poll_interval(), 17.0)
+
+        with (
+            mock.patch.object(rm, "POLL_SECONDS", 17),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 2.0),
+        ):
+            with mock.patch.object(rm.random, "uniform", return_value=-2.0) as uni_mock:
+                self.assertEqual(rm._next_poll_interval(), 15.0)
+                uni_mock.assert_called_once_with(-2.0, 2.0)
+
+            with mock.patch.object(rm.random, "uniform", return_value=2.0):
+                self.assertEqual(rm._next_poll_interval(), 19.0)
+
+            samples = [rm._next_poll_interval() for _ in range(100)]
+            self.assertTrue(all(15.0 <= val <= 19.0 for val in samples))
+            self.assertGreater(len(set(samples)), 1)
+
+    async def test_refresh_only_scan_is_fast_and_still_detects_cookie_banner_and_logout(self):
+        self.server.listings = []
+        async with rm.async_playwright() as pw:
+            browser = await rm.launch_browser(pw)
+            try:
+                ctx = await rm.create_context(browser)
+                page = await rm.create_page(ctx)
+                try:
+                    # Initial login & list open.
+                    res = await rm.scan_once(page, ctx, fresh_login=True, refresh_only=False)
+                    self.assertEqual(res, "ok")
+
+                    # Settled refresh-only scan should avoid fixed multi-second waits (< 2.0s).
+                    started = rm.time.monotonic()
+                    res = await rm.scan_once(page, ctx, fresh_login=False, refresh_only=True)
+                    elapsed = rm.time.monotonic() - started
+                    self.assertEqual(res, "ok")
+                    self.assertLess(elapsed, 2.0)
+
+                    # Cookie banner appearing during a refresh-only scan is still dismissed.
+                    await page.add_init_script(
+                        """
+                        if (window.sessionStorage.getItem('injectCookieBanner') === '1') {
+                            window.sessionStorage.removeItem('injectCookieBanner');
+                            window.addEventListener('DOMContentLoaded', () => {
+                                const div = document.createElement('div');
+                                div.id = 'cookie-consent-banner';
+                                div.innerHTML = '<button id="accept-cookies" onclick="this.parentElement.remove()">Accept all</button>';
+                                document.body.appendChild(div);
+                            });
+                        }
+                        """
+                    )
+                    await page.evaluate("window.sessionStorage.setItem('injectCookieBanner', '1')")
+                    res = await rm.scan_once(page, ctx, fresh_login=False, refresh_only=True)
+                    self.assertEqual(res, "ok")
+                    self.assertEqual(await page.locator("#cookie-consent-banner").count(), 0)
+
+                    # Session expiry during refresh-only scan still triggers relogin.
+                    with self.server.lock:
+                        self.server.valid_sessions.clear()
+                    res = await rm.scan_once(page, ctx, fresh_login=False, refresh_only=True)
+                    self.assertEqual(res, "relogin")
+
+                    # Direct is_logged_out behavior across states.
+                    await page.set_content("<header><a href='/logout'>Log out</a></header>")
+                    t0 = rm.time.monotonic()
+                    self.assertFalse(await rm.is_logged_out(page, timeout=2500))
+                    self.assertLess(rm.time.monotonic() - t0, 1.0)
+
+                    await page.set_content("<header><button>Log in</button></header>")
+                    self.assertTrue(await rm.is_logged_out(page, timeout=2500))
+
+                    await page.set_content("<header><span>Loading...</span></header>")
+                    self.assertFalse(await rm.is_logged_out(page, timeout=200))
+                finally:
+                    await rm._safe_close_context(ctx)
+            finally:
+                await browser.close()
 
 
 if __name__ == "__main__":
