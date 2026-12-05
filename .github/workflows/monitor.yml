@@ -1,6 +1,6 @@
 name: Roommatch monitor
 
-# Triggered every 10 minutes by an external cron service calling the workflow_dispatch API
+# Triggered every hour by an external cron service calling the workflow_dispatch API
 # (POST /repos/<owner>/<repo>/actions/workflows/monitor.yml/dispatches with {"ref":"main"}).
 # Inputs not sent by that call fall back to the defaults below.
 on:
@@ -15,9 +15,9 @@ on:
         type: boolean
         default: true
       loop_minutes:
-        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 9)"
+        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 58)"
         type: string
-        default: "9"
+        default: "58"
       reset_failed:
         description: "One-off: forget listings marked failed so they are retried"
         type: boolean
@@ -37,7 +37,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
 
@@ -96,7 +96,7 @@ jobs:
       - name: Resolve loop length
         env:
           INPUT_LOOP: ${{ inputs.loop_minutes }}
-        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-9}" >> "$GITHUB_ENV"
+        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-58}" >> "$GITHUB_ENV"
 
       - name: Log in, scan Matching offers, respond
         env:
@@ -104,7 +104,8 @@ jobs:
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_TELEGRAM_BOT_TOKEN: ${{ secrets.ROOMMATCH_TELEGRAM_BOT_TOKEN }}
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
-          ROOMMATCH_POLL_SECONDS: "30"
+          ROOMMATCH_POLL_SECONDS: "17"
+          ROOMMATCH_POLL_JITTER_SECONDS: "2"
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
           ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
