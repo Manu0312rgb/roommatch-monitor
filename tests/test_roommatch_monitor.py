@@ -1037,24 +1037,24 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_interval_jitter_bounds_and_zero_jitter(self):
         with (
-            mock.patch.object(rm, "POLL_SECONDS", 17),
+            mock.patch.object(rm, "POLL_SECONDS", 16),
             mock.patch.object(rm, "POLL_JITTER_SECONDS", 0.0),
         ):
-            self.assertEqual(rm._next_poll_interval(), 17.0)
+            self.assertEqual(rm._next_poll_interval(), 16.0)
 
         with (
-            mock.patch.object(rm, "POLL_SECONDS", 17),
-            mock.patch.object(rm, "POLL_JITTER_SECONDS", 2.0),
+            mock.patch.object(rm, "POLL_SECONDS", 16),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 1.0),
         ):
-            with mock.patch.object(rm.random, "uniform", return_value=-2.0) as uni_mock:
+            with mock.patch.object(rm.random, "uniform", return_value=-1.0) as uni_mock:
                 self.assertEqual(rm._next_poll_interval(), 15.0)
-                uni_mock.assert_called_once_with(-2.0, 2.0)
+                uni_mock.assert_called_once_with(-1.0, 1.0)
 
-            with mock.patch.object(rm.random, "uniform", return_value=2.0):
-                self.assertEqual(rm._next_poll_interval(), 19.0)
+            with mock.patch.object(rm.random, "uniform", return_value=1.0):
+                self.assertEqual(rm._next_poll_interval(), 17.0)
 
             samples = [rm._next_poll_interval() for _ in range(100)]
-            self.assertTrue(all(15.0 <= val <= 19.0 for val in samples))
+            self.assertTrue(all(15.0 <= val <= 17.0 for val in samples))
             self.assertGreater(len(set(samples)), 1)
 
     async def test_refresh_only_scan_is_fast_and_still_detects_cookie_banner_and_logout(self):

@@ -30,8 +30,8 @@ Environment variables:
   ROOMMATCH_HEADLESS       "1" (default) headless, "0" to watch it locally
   ROOMMATCH_LOOP_MINUTES   "0" (default) = one scan then exit. N > 0 = keep the browser
                            open for N minutes: stay logged in and just refresh the list
-  ROOMMATCH_POLL_SECONDS   pause between two refreshes in loop mode (default 17, min 15)
-  ROOMMATCH_POLL_JITTER_SECONDS  random +/- jitter added to poll interval (default 2)
+  ROOMMATCH_POLL_SECONDS   pause between two refreshes in loop mode (default 16, min 15)
+  ROOMMATCH_POLL_JITTER_SECONDS  random +/- jitter added to poll interval (default 1)
   ROOMMATCH_MAX_CONSECUTIVE_FAILURES  loop mode retries before failing (default 5)
   ROOMMATCH_RESET_FAILED   "1" = at start, forget listings marked failed so they are retried (one-off)
   ROOMMATCH_REUSE_SESSION  "0" (default) log in at the start of every run; "1" reuse the saved session
@@ -116,9 +116,9 @@ HEADLESS = os.getenv("ROOMMATCH_HEADLESS", "1").strip() == "1"
 AUTO_RESPOND = os.getenv("ROOMMATCH_AUTO_RESPOND", "1").strip() == "1"
 MAX_RESPONSES = max(1, int(os.getenv("ROOMMATCH_MAX_RESPONSES", "5").strip() or "5"))
 LOOP_MINUTES = max(0.0, float(os.getenv("ROOMMATCH_LOOP_MINUTES", "0").strip() or "0"))
-POLL_SECONDS = max(15, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "17").strip() or "17")))
+POLL_SECONDS = max(15, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "16").strip() or "16")))
 POLL_JITTER_SECONDS = max(
-    0.0, float(os.getenv("ROOMMATCH_POLL_JITTER_SECONDS", "2").strip() or "2")
+    0.0, float(os.getenv("ROOMMATCH_POLL_JITTER_SECONDS", "1").strip() or "1")
 )
 
 
