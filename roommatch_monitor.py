@@ -30,8 +30,17 @@ Environment variables:
   ROOMMATCH_HEADLESS       "1" (default) headless, "0" to watch it locally
   ROOMMATCH_LOOP_MINUTES   "0" (default) = one scan then exit. N > 0 = keep the browser
                            open for N minutes: stay logged in and just refresh the list
-  ROOMMATCH_POLL_SECONDS   pause between two refreshes in loop mode (default 16, min 15)
-  ROOMMATCH_POLL_JITTER_SECONDS  random +/- jitter added to poll interval (default 1)
+  ROOMMATCH_POLL_SECONDS   target spacing between scan starts during peak hours (default 9, min 5)
+  ROOMMATCH_POLL_JITTER_SECONDS  random +/- jitter added to peak poll interval (default 1.5)
+  ROOMMATCH_OFFPEAK_POLL_SECONDS target spacing outside peak hours (default 40; "0" disables throttling)
+  ROOMMATCH_OFFPEAK_JITTER_SECONDS random +/- jitter added to off-peak poll interval (default 5)
+  ROOMMATCH_PEAK_TZ        IANA timezone for the peak schedule (default Europe/Amsterdam)
+  ROOMMATCH_PEAK_START_HOUR peak window start hour inclusive, 0-23 (default 8)
+  ROOMMATCH_PEAK_END_HOUR  peak window end hour exclusive, 0-24 (default 18)
+  ROOMMATCH_PEAK_WEEKDAYS_ONLY "1" (default) Mon-Fri only, "0" every day
+  ROOMMATCH_MIN_PAUSE_SECONDS minimum sleep after a scan finishes (default 2, min 0.5)
+  ROOMMATCH_MAX_RATE_LIMIT_RETRIES HTTP 429 retries before failing in loop mode (default 8)
+  ROOMMATCH_BLOCK_ASSETS   "1" (default) abort images/media/fonts and trackers, "0" load everything
   ROOMMATCH_MAX_CONSECUTIVE_FAILURES  loop mode retries before failing (default 5)
   ROOMMATCH_RESET_FAILED   "1" = at start, forget listings marked failed so they are retried (one-off)
   ROOMMATCH_REUSE_SESSION  "0" (default) log in at the start of every run; "1" reuse the saved session
@@ -57,8 +66,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
@@ -111,30 +122,97 @@ EMPTY_LIST_RE = re.compile(
     r"geen\s+(?:aanbod|woningen|resultaten))\b",
     re.IGNORECASE,
 )
+GATEWAY_ERROR_RE = re.compile(
+    r"\b(?:502\s+bad\s+gateway|503\s+service|504\s+gateway|just\s+a\s+moment|"
+    r"too\s+many\s+requests|rate\s+limit(?:ed)?)\b",
+    re.IGNORECASE,
+)
+RATE_LIMIT_BODY_RE = re.compile(
+    r"\b(?:just\s+a\s+moment|too\s+many\s+requests|rate\s+limit(?:ed)?)\b",
+    re.IGNORECASE,
+)
 
 HEADLESS = os.getenv("ROOMMATCH_HEADLESS", "1").strip() == "1"
 AUTO_RESPOND = os.getenv("ROOMMATCH_AUTO_RESPOND", "1").strip() == "1"
 MAX_RESPONSES = max(1, int(os.getenv("ROOMMATCH_MAX_RESPONSES", "5").strip() or "5"))
 LOOP_MINUTES = max(0.0, float(os.getenv("ROOMMATCH_LOOP_MINUTES", "0").strip() or "0"))
-POLL_SECONDS = max(15, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "16").strip() or "16")))
+POLL_SECONDS = max(5, int(float(os.getenv("ROOMMATCH_POLL_SECONDS", "9").strip() or "9")))
 POLL_JITTER_SECONDS = max(
-    0.0, float(os.getenv("ROOMMATCH_POLL_JITTER_SECONDS", "1").strip() or "1")
+    0.0, float(os.getenv("ROOMMATCH_POLL_JITTER_SECONDS", "1.5").strip() or "1.5")
+)
+_raw_offpeak = float(os.getenv("ROOMMATCH_OFFPEAK_POLL_SECONDS", "40").strip() or "40")
+OFFPEAK_POLL_SECONDS = 0 if _raw_offpeak <= 0 else max(POLL_SECONDS, int(_raw_offpeak))
+OFFPEAK_JITTER_SECONDS = max(
+    0.0, float(os.getenv("ROOMMATCH_OFFPEAK_JITTER_SECONDS", "5").strip() or "5")
+)
+PEAK_TZ = os.getenv("ROOMMATCH_PEAK_TZ", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
+PEAK_START_HOUR = max(0, min(23, int(os.getenv("ROOMMATCH_PEAK_START_HOUR", "8").strip() or "8")))
+PEAK_END_HOUR = max(0, min(24, int(os.getenv("ROOMMATCH_PEAK_END_HOUR", "18").strip() or "18")))
+PEAK_WEEKDAYS_ONLY = os.getenv("ROOMMATCH_PEAK_WEEKDAYS_ONLY", "1").strip() == "1"
+MIN_PAUSE_SECONDS = max(0.5, float(os.getenv("ROOMMATCH_MIN_PAUSE_SECONDS", "2").strip() or "2"))
+MAX_RATE_LIMIT_RETRIES = max(
+    1, int(os.getenv("ROOMMATCH_MAX_RATE_LIMIT_RETRIES", "8").strip() or "8")
+)
+BLOCK_ASSETS = os.getenv("ROOMMATCH_BLOCK_ASSETS", "1").strip() == "1"
+
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+BLOCKED_TRACKER_HOSTS = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "analytics.google.com",
+    "doubleclick.net",
+    "hotjar.com",
+    "clarity.ms",
+    "connect.facebook.net",
+    "maps.googleapis.com",
+    "maps.gstatic.com",
+    "tile.openstreetmap.org",
 )
 
 
-def _next_poll_interval():
+def _get_peak_tz():
+    try:
+        return ZoneInfo(PEAK_TZ)
+    except Exception:
+        log.warning("Invalid ROOMMATCH_PEAK_TZ=%r; falling back to UTC.", PEAK_TZ)
+        return timezone.utc
+
+
+def _is_peak_window(now=None):
+    """True when `now` falls inside the configured peak polling window."""
+    if OFFPEAK_POLL_SECONDS <= 0:
+        return True
+    dt = now if now is not None else datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local = dt.astimezone(_get_peak_tz())
+    if PEAK_WEEKDAYS_ONLY and local.weekday() >= 5:
+        return False
+    if PEAK_START_HOUR == PEAK_END_HOUR:
+        return True
+    if PEAK_START_HOUR < PEAK_END_HOUR:
+        return PEAK_START_HOUR <= local.hour < PEAK_END_HOUR
+    return local.hour >= PEAK_START_HOUR or local.hour < PEAK_END_HOUR
+
+
+def _next_poll_interval(now=None):
     """Target spacing (seconds) between consecutive scan starts, with symmetric jitter."""
-    base = float(POLL_SECONDS)
-    if POLL_JITTER_SECONDS <= 0:
+    if _is_peak_window(now):
+        base = float(POLL_SECONDS)
+        jitter_cfg = float(POLL_JITTER_SECONDS)
+    else:
+        base = float(max(POLL_SECONDS, OFFPEAK_POLL_SECONDS))
+        jitter_cfg = float(OFFPEAK_JITTER_SECONDS)
+    if jitter_cfg <= 0:
         return base
-    jitter = min(float(POLL_JITTER_SECONDS), base)
+    jitter = min(jitter_cfg, base)
     return base + random.uniform(-jitter, jitter)
 
 
 MAX_CONSECUTIVE_FAILURES = max(
     1, int(os.getenv("ROOMMATCH_MAX_CONSECUTIVE_FAILURES", "5").strip() or "5")
 )  # loop mode: give up (and let the supervisor restart us) after this many
-SCAN_MARGIN_SECONDS = 15.0  # stop before the deadline so cron jobs don't overlap
+SCAN_MARGIN_SECONDS = 10.0  # stop before the deadline so cron jobs don't overlap
 MAX_ATTEMPTS = 3            # retries for a listing whose Respond failed
 ALERT_COOLDOWN = 6 * 3600   # seconds between "something is broken" alerts
 
@@ -166,6 +244,14 @@ log = logging.getLogger("roommatch")
 
 class TransientSiteError(RuntimeError):
     """Temporary site/network failure (e.g. HTTP 5xx/429 or transient navigation hiccup)."""
+
+
+class RateLimitError(TransientSiteError):
+    """HTTP 429 or bot-challenge page requesting a temporary backoff."""
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class LoginError(RuntimeError):
@@ -487,12 +573,38 @@ async def launch_browser(p):
         return await p.chromium.launch(channel="chrome", headless=HEADLESS, args=launch_args)
 
 
+def _should_block_request(resource_type, url):
+    if resource_type in BLOCKED_RESOURCE_TYPES:
+        return True
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == h or host.endswith(f".{h}") for h in BLOCKED_TRACKER_HOSTS)
+
+
+async def _block_assets_route(route):
+    try:
+        req = route.request
+        if _should_block_request(req.resource_type, req.url):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        pass
+
+
 async def create_context(browser, storage_state=None):
-    return await browser.new_context(
+    context = await browser.new_context(
         viewport={"width": 1440, "height": 1000},
         locale="en-US",
         storage_state=storage_state,
     )
+    if BLOCK_ASSETS:
+        await context.route("**/*", _block_assets_route)
+    return context
 
 
 async def _dismiss_dialog(dialog):
@@ -572,8 +684,37 @@ def url_has_filters(url, base_list_url=None, direct_only=None, require_english=F
     return True
 
 
+def _parse_retry_after(resp):
+    """Best-effort parse of a numeric Retry-After HTTP header in seconds."""
+    if resp is None:
+        return None
+    try:
+        headers = resp.headers or {}
+    except Exception:
+        return None
+    raw = None
+    for k, v in headers.items():
+        if str(k).lower() == "retry-after":
+            raw = str(v).strip()
+            break
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
 def _check_response_status(resp, action_desc):
-    if resp is not None and (resp.status >= 500 or resp.status == 429):
+    if resp is None:
+        return
+    if resp.status == 429:
+        raise RateLimitError(
+            f"HTTP 429 while {action_desc}",
+            retry_after=_parse_retry_after(resp),
+        )
+    if resp.status >= 500:
         raise TransientSiteError(f"HTTP {resp.status} while {action_desc}")
 
 
@@ -781,6 +922,20 @@ async def login(page):
     log.info("Logged in, back on Roommatch: %s", page.url.split("#")[0])
 
 
+async def _wait_for_list_or_auth_ready(page, timeout=12000):
+    """Wait until listings, an empty-list message, a Log in button, or a gateway/rate-limit page appears."""
+    detail_links = page.locator('a[href*="/detail"]').first
+    empty_loc = visible(page, page.get_by_text(EMPTY_LIST_RE)).first
+    login_loc = visible(page, interactive_locator(page, LOGIN_LABEL)).first
+    error_loc = visible(page, page.get_by_text(GATEWAY_ERROR_RE)).first
+    return await _wait_any([
+        asyncio.create_task(detail_links.wait_for(state="attached", timeout=timeout)),
+        asyncio.create_task(empty_loc.wait_for(state="visible", timeout=timeout)),
+        asyncio.create_task(login_loc.wait_for(state="visible", timeout=timeout)),
+        asyncio.create_task(error_loc.wait_for(state="visible", timeout=timeout)),
+    ])
+
+
 async def open_list(page, list_url, refresh_only=False):
     """Open the filtered listing page (English) and let the SPA read the filters.
     refresh_only=True: if we are already on the filtered list, just reload it."""
@@ -801,20 +956,31 @@ async def open_list(page, list_url, refresh_only=False):
         resp = await page.reload(wait_until="domcontentloaded", timeout=45000)  # make the SPA re-read the hash
         _check_response_status(resp, "reloading list for hash filters")
 
-    settled = await settle(page, timeout=10000)
-    await dismiss_cookie_banner(page, timeout=0 if (refresh_only and settled) else 800)
-
     if not url_has_filters(page.url, require_english=False):
         log.warning("Filters missing from URL (%s); re-applying list URL.", page.url)
         resp = await page.goto(list_url, wait_until="domcontentloaded", timeout=45000)
         _check_response_status(resp, "re-applying list filters")
         resp = await page.reload(wait_until="domcontentloaded", timeout=45000)
         _check_response_status(resp, "reloading list for hash filters")
-        settled = await settle(page, timeout=10000)
         if not url_has_filters(page.url, require_english=False):
             raise RuntimeError(f"Filters not active in URL after navigation: {page.url}")
 
-    return settled
+    ready = await _wait_for_list_or_auth_ready(page, timeout=12000)
+    await dismiss_cookie_banner(page, timeout=0 if (refresh_only and ready) else 800)
+
+    if not url_has_filters(page.url, require_english=False):
+        log.warning("Filters missing from URL after render (%s); re-applying list URL.", page.url)
+        resp = await page.goto(list_url, wait_until="domcontentloaded", timeout=45000)
+        _check_response_status(resp, "re-applying list filters")
+        resp = await page.reload(wait_until="domcontentloaded", timeout=45000)
+        _check_response_status(resp, "reloading list for hash filters")
+        if not url_has_filters(page.url, require_english=False):
+            raise RuntimeError(f"Filters not active in URL after navigation: {page.url}")
+        ready = await _wait_for_list_or_auth_ready(page, timeout=12000)
+        if not url_has_filters(page.url, require_english=False):
+            raise RuntimeError(f"Filters not active in URL after navigation: {page.url}")
+
+    return ready
 
 
 # --------------------------------------------------------------------------- #
@@ -854,41 +1020,7 @@ async def _wait_any(tasks):
                 await t
 
 
-async def collect_listings(page, settled=True):
-    # Playwright locators see inside open shadow DOM (document.querySelectorAll does not),
-    # and the site is built from web components.
-    detail_links = page.locator('a[href*="/detail"]')
-    empty_loc = visible(page, page.get_by_text(EMPTY_LIST_RE)).first
-    wait_ms = 8000 if settled else 20000
-    await _wait_any([
-        asyncio.create_task(detail_links.first.wait_for(state="attached", timeout=wait_ms)),
-        asyncio.create_task(empty_loc.wait_for(state="visible", timeout=wait_ms)),
-    ])
-
-    count = await detail_links.count()
-    if count > 0:
-        # Scroll a little so lazily rendered cards appear, stopping early if nothing new loads.
-        prev_count = count
-        stagnant = 0
-        loaded_more = False
-        for _ in range(3):
-            try:
-                await page.mouse.wheel(0, 3000)
-            except Exception:
-                break
-            await page.wait_for_timeout(300)
-            new_count = await detail_links.count()
-            if new_count > prev_count:
-                prev_count = new_count
-                stagnant = 0
-                loaded_more = True
-            else:
-                stagnant += 1
-                if stagnant >= 2:
-                    break
-        if loaded_more:
-            await page.wait_for_timeout(800)
-
+async def _extract_listings(page):
     raw = await page.locator("a[href]").evaluate_all(READ_LINKS_JS)
     host = urlparse(page.url).netloc
     found = {}
@@ -921,21 +1053,95 @@ async def collect_listings(page, settled=True):
     return list(found.values())
 
 
+def _has_actionable_item(items, transient_retries=None):
+    for item in items:
+        row = get_offer(item["key"])
+        slug = item["url"].rstrip("/").rsplit("/", 1)[-1]
+        if row and (
+            row["status"] in DONE_STATUSES
+            or (row["status"] == "failed" and row["attempts"] >= MAX_ATTEMPTS)
+        ):
+            continue
+        if has_done_slug(slug):
+            continue
+        if transient_retries is not None and transient_retries.get(item["key"], 0) >= 2:
+            continue
+        return True
+    return False
+
+
+async def collect_listings(page, settled=True, transient_retries=None):
+    # Playwright locators see inside open shadow DOM (document.querySelectorAll does not),
+    # and the site is built from web components.
+    detail_links = page.locator('a[href*="/detail"]')
+    empty_loc = visible(page, page.get_by_text(EMPTY_LIST_RE)).first
+    wait_ms = 5000 if settled else 10000
+    await _wait_any([
+        asyncio.create_task(detail_links.first.wait_for(state="attached", timeout=wait_ms)),
+        asyncio.create_task(empty_loc.wait_for(state="visible", timeout=wait_ms)),
+    ])
+
+    items = await _extract_listings(page)
+    if len(items) >= 5 and not _has_actionable_item(items, transient_retries=transient_retries):
+        # Scroll a little so lazily rendered cards appear, stopping early if nothing new loads.
+        prev_count = await detail_links.count()
+        stagnant = 0
+        loaded_more = False
+        for _ in range(3):
+            try:
+                await page.mouse.wheel(0, 3000)
+            except Exception:
+                break
+            await page.wait_for_timeout(300)
+            new_count = await detail_links.count()
+            if new_count > prev_count:
+                prev_count = new_count
+                stagnant = 0
+                loaded_more = True
+            else:
+                stagnant += 1
+                if stagnant >= 2:
+                    break
+        if loaded_more:
+            await page.wait_for_timeout(800)
+            items = await _extract_listings(page)
+
+    return items
+
+
 async def close_popup(page):
     """Close the reminder popup that appears after responding.
     Escape is the primary method (confirmed to work); close buttons are a fallback.
     Never clicks 'delete'."""
-    await page.wait_for_timeout(1200)
-    try:
-        await page.keyboard.press("Escape")
-        await page.wait_for_timeout(600)
-    except Exception:
-        pass
-
     dialogs = visible(
         page,
         page.locator('[role="dialog"], [aria-modal="true"], .modal, [class*="modal"], [class*="popup"]'),
     )
+    saw_dialog = False
+    try:
+        await dialogs.first.wait_for(state="visible", timeout=1200)
+        saw_dialog = True
+    except Exception:
+        saw_dialog = False
+
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+
+    if saw_dialog:
+        try:
+            await dialogs.first.wait_for(state="hidden", timeout=600)
+        except Exception:
+            pass
+    else:
+        try:
+            if await dialogs.count() == 0:
+                return
+            await dialogs.first.wait_for(state="hidden", timeout=600)
+        except Exception:
+            pass
+
     try:
         if await dialogs.count() == 0:
             return
@@ -952,7 +1158,10 @@ async def close_popup(page):
             await btn.wait_for(state="visible", timeout=1500)
             await btn.click(timeout=2000)
             log.info("Closed popup with its close button.")
-            await page.wait_for_timeout(600)
+            try:
+                await dialogs.first.wait_for(state="hidden", timeout=600)
+            except Exception:
+                pass
             return
         except Exception:
             continue
@@ -980,6 +1189,18 @@ async def open_from_list(page, item, list_url):
         return None
 
     link = await _pick_visible_link() if url_has_filters(page.url, require_english=False) else None
+    if link is None and not url_has_filters(page.url, require_english=False) and re.search(r"/details?/", page.url):
+        try:
+            await page.go_back(wait_until="domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        if url_has_filters(page.url, require_english=False):
+            combined = visible(page, page.locator(f"{exact_sel}, {fallback_sel}")).first
+            try:
+                await combined.wait_for(state="visible", timeout=2500)
+            except PlaywrightTimeoutError:
+                pass
+            link = await _pick_visible_link()
     if link is None:
         await open_list(page, list_url)
         combined = visible(page, page.locator(f"{exact_sel}, {fallback_sel}")).first
@@ -1013,7 +1234,7 @@ async def open_from_list(page, item, list_url):
                 return new_pages[-1]
             if re.search(r"/details?/", page.url):
                 return page
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.05)
         return None
 
     target = await _wait_for_target()
@@ -1030,7 +1251,6 @@ async def open_from_list(page, item, list_url):
         await target.wait_for_load_state("domcontentloaded", timeout=15000)
     except Exception:
         pass
-    await settle(target, timeout=10000)
     return target
 
 
@@ -1216,8 +1436,11 @@ async def respond_on_listing(page, item, row):
         except PlaywrightTimeoutError:
             pass
         if await delete_any.is_visible():
-            await _notify_new_listing_once(item, row)
-            await close_popup(page)
+            notify_task = asyncio.create_task(_notify_new_listing_once(item, row))
+            try:
+                await close_popup(page)
+            finally:
+                await notify_task
             await notify(f"✅ Responded: {item['title']}\n{item['url']}")
             return "responded", True
         respond_el, target_kind = await _pick_respond_target(locs)
@@ -1265,21 +1488,28 @@ async def respond_on_listing(page, item, row):
             await second_el.click(timeout=8000)
             log.info("Clicked second-step Respond (%s): %s", second_kind, item["url"])
 
-    await _notify_new_listing_once(item, row)
-    await close_popup(page)
-
+    notify_task = asyncio.create_task(_notify_new_listing_once(item, row))
     try:
-        await delete_any.wait_for(state="visible", timeout=15000)
-    except PlaywrightTimeoutError:
-        resp = await page.reload(wait_until="domcontentloaded", timeout=30000)
-        _check_response_status(resp, "confirming response after reload")
-        await settle(page, timeout=10000)
+        await close_popup(page)
+
         try:
-            await delete_any.wait_for(state="visible", timeout=10000)
+            await delete_any.wait_for(state="visible", timeout=15000)
         except PlaywrightTimeoutError:
-            await save_debug(page, reason="respond_unconfirmed")
-            await notify(f"❌ Respond clicked but could not confirm it worked:\n{item['url']}")
-            return "failed", True
+            resp = await page.reload(wait_until="domcontentloaded", timeout=30000)
+            _check_response_status(resp, "confirming response after reload")
+            await settle(page, timeout=10000)
+            try:
+                await delete_any.wait_for(state="visible", timeout=10000)
+            except PlaywrightTimeoutError:
+                await notify_task
+                await save_debug(page, reason="respond_unconfirmed")
+                await notify(f"❌ Respond clicked but could not confirm it worked:\n{item['url']}")
+                return "failed", True
+    finally:
+        if not notify_task.done():
+            await notify_task
+        else:
+            notify_task.result()
 
     await notify(f"✅ Responded: {item['title']}\n{item['url']}")
     return "responded", True
@@ -1307,8 +1537,14 @@ async def scan_once(page, context, fresh_login=False, refresh_only=False, debug_
     else:
         log.info("%s list: %s", "Refreshing" if refresh_only else "Opening", LIST_URL)
         settled = await open_list(page, LIST_URL, refresh_only=refresh_only)
-        auth_timeout = 500 if (refresh_only and settled) else 2500
-        if await is_logged_out(page, timeout=auth_timeout):
+        if refresh_only:
+            if await is_logged_out(page, timeout=0):
+                log.info("Logged out (session expired): requesting clean re-login.")
+                return "relogin"
+            if not settled and await is_logged_out(page, timeout=2500):
+                log.info("Logged out (session expired): requesting clean re-login.")
+                return "relogin"
+        elif await is_logged_out(page, timeout=2500):
             log.info("Logged out (session expired): requesting clean re-login.")
             return "relogin"
 
@@ -1319,20 +1555,21 @@ async def scan_once(page, context, fresh_login=False, refresh_only=False, debug_
     if "/en/" not in urlparse(page.url).path:
         log.warning("The list page is not the English one; listing titles may be in Dutch.")
 
-    items = await collect_listings(page, settled=settled)
+    items = await collect_listings(page, settled=settled, transient_retries=transient_retries)
     log.info("%d listing(s) on the filtered list.", len(items))
 
     if not items:
+        if refresh_only and await is_logged_out(page, timeout=300):
+            log.info("Logged out (session expired): requesting clean re-login.")
+            return "relogin"
         # Normal when nothing matches. Nothing is written to the DB here, so an
         # empty scan never creates a commit.
         body_raw = await page.locator("body").inner_text(timeout=5000)
         body = re.sub(r"\s+", " ", body_raw).strip()
         log.info("No listings. Page text starts with: %s", body[:300])
-        if not body or re.search(
-            r"\b(?:502\s+bad\s+gateway|503\s+service|504\s+gateway|just\s+a\s+moment)\b",
-            body,
-            re.IGNORECASE,
-        ):
+        if RATE_LIMIT_BODY_RE.search(body):
+            raise RateLimitError(f"Rate limit or bot-challenge page on list scan: {body[:120]!r}")
+        if not body or GATEWAY_ERROR_RE.search(body):
             raise TransientSiteError(f"Empty or gateway error page on list scan: {body[:120]!r}")
         if debug_empty:
             await save_debug(page, reason="debug_empty")
@@ -1385,21 +1622,38 @@ async def scan_once(page, context, fresh_login=False, refresh_only=False, debug_
 
 
 async def run(browser, saved_session=None):
-    poll_desc = (
+    peak_desc = (
         f"{POLL_SECONDS}±{POLL_JITTER_SECONDS:g}s"
         if POLL_JITTER_SECONDS > 0
         else f"{POLL_SECONDS}s"
     )
+    if OFFPEAK_POLL_SECONDS > 0:
+        offpeak_desc = (
+            f"{max(POLL_SECONDS, OFFPEAK_POLL_SECONDS)}±{OFFPEAK_JITTER_SECONDS:g}s"
+            if OFFPEAK_JITTER_SECONDS > 0
+            else f"{max(POLL_SECONDS, OFFPEAK_POLL_SECONDS)}s"
+        )
+        days_desc = "Mon-Fri" if PEAK_WEEKDAYS_ONLY else "daily"
+        schedule_desc = (
+            f"peak {peak_desc} ({days_desc} {PEAK_START_HOUR:02d}:00-{PEAK_END_HOUR:02d}:00 {PEAK_TZ}), "
+            f"off-peak {offpeak_desc}"
+        )
+    else:
+        schedule_desc = f"refresh every {peak_desc}"
     log.info(
-        "Direct offer only: %s | areas: %d | %s",
+        "Direct offer only: %s | areas: %d | assets blocked: %s | %s",
         "yes" if DIRECT_ONLY else "NO",
         len(LOCATIONS),
-        f"loop {LOOP_MINUTES:g} min, refresh every {poll_desc}" if LOOP_MINUTES > 0 else "single scan",
+        "yes" if BLOCK_ASSETS else "no",
+        f"loop {LOOP_MINUTES:g} min, {schedule_desc}" if LOOP_MINUTES > 0 else "single scan",
     )
     debug_empty_env = os.getenv("ROOMMATCH_DEBUG_EMPTY", "0").strip() == "1"
     deadline = time.monotonic() + LOOP_MINUTES * 60
     cycle = 0
     consecutive_failures = 0
+    rate_limit_hits = 0
+    cooldown_extra = 0.0
+    last_peak_state = None
     successful_cycles = 0
     transient_retries = {}
     need_login = saved_session is None
@@ -1410,6 +1664,14 @@ async def run(browser, saved_session=None):
         while True:
             cycle += 1
             started = time.monotonic()
+            if LOOP_MINUTES > 0 and OFFPEAK_POLL_SECONDS > 0:
+                in_peak = _is_peak_window()
+                if in_peak != last_peak_state:
+                    last_peak_state = in_peak
+                    if in_peak:
+                        log.info("Switching to peak polling (~%s).", peak_desc)
+                    else:
+                        log.info("Switching to off-peak polling (~%s).", offpeak_desc)
             try:
                 if need_login and cycle > 1:
                     await _safe_close_context(context)
@@ -1444,7 +1706,51 @@ async def run(browser, saved_session=None):
 
                 need_login = False
                 consecutive_failures = 0
+                rate_limit_hits = 0
+                if cooldown_extra > 0:
+                    cooldown_extra = max(0.0, cooldown_extra - 5.0)
                 successful_cycles += 1
+            except RateLimitError as exc:
+                rate_limit_hits += 1
+                await save_debug(page, reason=f"cycle_{cycle}_rate_limit_{rate_limit_hits}")
+
+                if LOOP_MINUTES <= 0:
+                    if rate_limit_hits < 2:
+                        pause = min(15.0, float(exc.retry_after or 5.0))
+                        log.warning(
+                            "Rate limited on single scan (%d/2): %s; retrying in %.1fs.",
+                            rate_limit_hits,
+                            exc,
+                            pause,
+                        )
+                        await asyncio.sleep(pause)
+                        continue
+                    raise
+
+                if rate_limit_hits >= MAX_RATE_LIMIT_RETRIES:
+                    raise
+
+                base_backoff = min(180.0, 20.0 * (2 ** (rate_limit_hits - 1)))
+                pause = max(base_backoff, float(exc.retry_after or 0.0)) + random.uniform(0.0, 5.0)
+                cooldown_extra = max(cooldown_extra, 10.0)
+                if time.monotonic() + pause + SCAN_MARGIN_SECONDS >= deadline:
+                    if successful_cycles > 0:
+                        log.info(
+                            "Stopping loop near deadline after rate limit (%d successful scan(s)).",
+                            successful_cycles,
+                        )
+                        return True
+                    raise
+                log.warning(
+                    "Rate limited on scan %d (%d/%d): %s; keeping session and backing off %.1fs.",
+                    cycle,
+                    rate_limit_hits,
+                    MAX_RATE_LIMIT_RETRIES,
+                    exc,
+                    pause,
+                )
+                await asyncio.sleep(pause)
+                continue
             except Exception as exc:
                 consecutive_failures += 1
                 await save_debug(page, reason=f"cycle_{cycle}_failure_{type(exc).__name__}")
@@ -1493,9 +1799,12 @@ async def run(browser, saved_session=None):
                 await asyncio.sleep(pause)
                 continue
 
-            # POLL_SECONDS (± POLL_JITTER_SECONDS) is the spacing between scan STARTS,
-            # so the pause shrinks by the time the scan took.
-            pause = max(5.0, _next_poll_interval() - (time.monotonic() - started))
+            # Target interval (with jitter + any post-429 cooldown) is the spacing between
+            # scan STARTS, so the pause shrinks by the time the scan took.
+            pause = max(
+                MIN_PAUSE_SECONDS,
+                _next_poll_interval() + cooldown_extra - (time.monotonic() - started),
+            )
             if LOOP_MINUTES <= 0 or time.monotonic() + pause + SCAN_MARGIN_SECONDS >= deadline:
                 return True
             await asyncio.sleep(pause)

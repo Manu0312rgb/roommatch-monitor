@@ -15,9 +15,9 @@ on:
         type: boolean
         default: true
       loop_minutes:
-        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 58)"
+        description: "Minutes to stay logged in and keep refreshing (0 = single scan; the website cron uses the default, 59.5)"
         type: string
-        default: "58"
+        default: "59.5"
       reset_failed:
         description: "One-off: forget listings marked failed so they are retried"
         type: boolean
@@ -96,7 +96,7 @@ jobs:
       - name: Resolve loop length
         env:
           INPUT_LOOP: ${{ inputs.loop_minutes }}
-        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-58}" >> "$GITHUB_ENV"
+        run: echo "ROOMMATCH_LOOP_MINUTES=${INPUT_LOOP:-59.5}" >> "$GITHUB_ENV"
 
       - name: Log in, scan Matching offers, respond
         env:
@@ -104,8 +104,15 @@ jobs:
           ROOMMATCH_PASSWORD: ${{ secrets.ROOMMATCH_PASSWORD }}
           ROOMMATCH_TELEGRAM_BOT_TOKEN: ${{ secrets.ROOMMATCH_TELEGRAM_BOT_TOKEN }}
           ROOMMATCH_TELEGRAM_CHAT_ID: ${{ secrets.ROOMMATCH_TELEGRAM_CHAT_ID }}
-          ROOMMATCH_POLL_SECONDS: "16"
-          ROOMMATCH_POLL_JITTER_SECONDS: "1"
+          ROOMMATCH_POLL_SECONDS: "9"
+          ROOMMATCH_POLL_JITTER_SECONDS: "1.5"
+          ROOMMATCH_OFFPEAK_POLL_SECONDS: "40"
+          ROOMMATCH_OFFPEAK_JITTER_SECONDS: "5"
+          ROOMMATCH_PEAK_TZ: "Europe/Amsterdam"
+          ROOMMATCH_PEAK_START_HOUR: "8"
+          ROOMMATCH_PEAK_END_HOUR: "18"
+          ROOMMATCH_PEAK_WEEKDAYS_ONLY: "1"
+          ROOMMATCH_BLOCK_ASSETS: "1"
           ROOMMATCH_HEADLESS: "1"
           ROOMMATCH_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
           ROOMMATCH_DIRECT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.direct_only == false && '0' || '1' }}
