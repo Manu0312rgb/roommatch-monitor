@@ -6,8 +6,10 @@ import logging
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -61,11 +63,39 @@ class MockRoommatchServer:
                     outer.requests.append((self.command, self.path, self.headers.get("Host", "")))
                     status_override = outer.path_status_queue.get(path)
                     if status_override:
-                        code = status_override.pop(0)
+                        entry = status_override.pop(0)
                         if not status_override:
                             del outer.path_status_queue[path]
-                        self._send_html(code, f"<h1>{code} Bad Gateway</h1>")
+                        if isinstance(entry, tuple):
+                            code, headers = entry
+                        else:
+                            code, headers = entry, None
+                        self._send_html(code, f"<h1>{code} Error</h1>", extra_headers=headers)
                         return
+
+                if path in ("/portal/uploads/dwelling/pictures/slow.png", "/fonts/slow.woff2"):
+                    with outer.lock:
+                        outer.asset_hits.append(path)
+                    time.sleep(3.0)
+                    body = b"fakeasset"
+                    try:
+                        self.send_response(200)
+                        ctype = "image/png" if path.endswith(".png") else "font/woff2"
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+
+                if path == "/api/slow-bg":
+                    time.sleep(8.0)
+                    try:
+                        self._send_html(200, '{"ok": true}')
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
 
                 if path == "/":
                     authed = self._is_authed()
@@ -162,6 +192,8 @@ class MockRoommatchServer:
                         use_shadow = outer.use_shadow_dom
                         empty_text = outer.empty_text
                         strip_filters = outer.strip_filters_on_list
+                        list_extra_html = outer.list_extra_html
+                        lazy_item = outer.lazy_item_on_scroll
                     header = '<a href="/logout">Log out</a>' if authed else '<button>Log in</button>'
                     cards_js = []
                     for item in listings:
@@ -185,9 +217,27 @@ class MockRoommatchServer:
                     cards_html = "".join(cards_js)
                     empty_html = f'<div class="empty">{empty_text}</div>' if not listings else ""
                     strip_js = "history.replaceState(null, '', '/en/offerings/to-rent');" if strip_filters else ""
+                    lazy_js = ""
+                    if lazy_item:
+                        lazy_card = (
+                            f'<div class="card"><a href="/en/offerings/to-rent/details/{lazy_item["slug"]}">'
+                            f'{lazy_item["title"]}</a></div>'
+                        )
+                        lazy_js = f"""
+                        let lazyAdded = false;
+                        window.addEventListener('wheel', () => {{
+                          if (!lazyAdded) {{
+                            lazyAdded = true;
+                            const d = document.createElement('div');
+                            d.innerHTML = {json.dumps(lazy_card)};
+                            app.appendChild(d.firstElementChild);
+                          }}
+                        }});
+                        """
                     html = f"""<!doctype html>
                     <html><body>
                     <header>{header}</header>
+                    {list_extra_html}
                     <div id="app"></div>
                     <script>
                       {strip_js}
@@ -206,6 +256,7 @@ class MockRoommatchServer:
                       }} else {{
                         app.innerHTML = `{cards_html or empty_html}`;
                       }}
+                      {lazy_js}
                     </script>
                     </body></html>"""
                     self._send_html(200, html)
@@ -434,6 +485,27 @@ class MockRoommatchServer:
                           }}
                         </script>
                         """
+                    elif state == "slow_background_fetch":
+                        controls = f"""
+                        <div id="reageer-section" data-testid="aanbod-reageer-section">
+                          <div data-testid="aanbod-reageer-section-title">Respond</div>
+                          <div data-zds-name="ZdsButton" data-testid="add-reactie-button">
+                            <div><button id="slow-bg-respond-btn" onclick="doRespond()">Respond</button></div>
+                          </div>
+                        </div>
+                        <script>
+                          fetch('/api/slow-bg').catch(() => {{}});
+                          function doRespond() {{
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('slow-bg-respond-btn').outerHTML = '<button>Delete response</button>';
+                            }});
+                          }}
+                        </script>
+                        """
                     else:
                         controls = """
                         <div class="modal" style="display:none"><button>Close</button></div>
@@ -462,9 +534,10 @@ class MockRoommatchServer:
                           }
                         </script>
                         """ % slug
+                    extra_html = item.get("extra_html", "")
                     self._send_html(
                         200,
-                        f'<!doctype html><html><body><header><a href="/logout">Log out</a></header><h1>{item["title"]}</h1>{controls}</body></html>',
+                        f'<!doctype html><html><body><header><a href="/logout">Log out</a></header>{extra_html}<h1>{item["title"]}</h1>{controls}</body></html>',
                     )
                     return
 
@@ -512,6 +585,9 @@ class MockRoommatchServer:
             self.require_direct_in_hash = True
             self.strip_filters_on_list = False
             self.empty_text = "0 results"
+            self.asset_hits = []
+            self.list_extra_html = ""
+            self.lazy_item_on_scroll = None
 
     def close(self):
         self.httpd.shutdown()
@@ -550,6 +626,8 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(rm, "LOOP_MINUTES", 0.0),
             mock.patch.object(rm, "POLL_SECONDS", 1),
             mock.patch.object(rm, "POLL_JITTER_SECONDS", 0.0),
+            mock.patch.object(rm, "OFFPEAK_POLL_SECONDS", 0),
+            mock.patch.object(rm, "MIN_PAUSE_SECONDS", 0.5),
             mock.patch.object(rm, "SCAN_MARGIN_SECONDS", 0.0),
             mock.patch.object(rm, "MAX_CONSECUTIVE_FAILURES", 5),
             mock.patch.object(rm, "USE_SESSION", False),
@@ -1037,25 +1115,58 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_interval_jitter_bounds_and_zero_jitter(self):
         with (
-            mock.patch.object(rm, "POLL_SECONDS", 16),
+            mock.patch.object(rm, "POLL_SECONDS", 9),
             mock.patch.object(rm, "POLL_JITTER_SECONDS", 0.0),
+            mock.patch.object(rm, "OFFPEAK_POLL_SECONDS", 0),
         ):
-            self.assertEqual(rm._next_poll_interval(), 16.0)
+            self.assertEqual(rm._next_poll_interval(), 9.0)
 
         with (
-            mock.patch.object(rm, "POLL_SECONDS", 16),
-            mock.patch.object(rm, "POLL_JITTER_SECONDS", 1.0),
+            mock.patch.object(rm, "POLL_SECONDS", 9),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 1.5),
+            mock.patch.object(rm, "OFFPEAK_POLL_SECONDS", 0),
         ):
-            with mock.patch.object(rm.random, "uniform", return_value=-1.0) as uni_mock:
-                self.assertEqual(rm._next_poll_interval(), 15.0)
-                uni_mock.assert_called_once_with(-1.0, 1.0)
+            with mock.patch.object(rm.random, "uniform", return_value=-1.5) as uni_mock:
+                self.assertEqual(rm._next_poll_interval(), 7.5)
+                uni_mock.assert_called_once_with(-1.5, 1.5)
 
-            with mock.patch.object(rm.random, "uniform", return_value=1.0):
-                self.assertEqual(rm._next_poll_interval(), 17.0)
+            with mock.patch.object(rm.random, "uniform", return_value=1.5):
+                self.assertEqual(rm._next_poll_interval(), 10.5)
 
             samples = [rm._next_poll_interval() for _ in range(100)]
-            self.assertTrue(all(15.0 <= val <= 17.0 for val in samples))
+            self.assertTrue(all(7.5 <= val <= 10.5 for val in samples))
             self.assertGreater(len(set(samples)), 1)
+
+        # Peak/off-peak schedule in Europe/Amsterdam across winter (CET) and summer (CEST).
+        with (
+            mock.patch.object(rm, "POLL_SECONDS", 9),
+            mock.patch.object(rm, "POLL_JITTER_SECONDS", 1.5),
+            mock.patch.object(rm, "OFFPEAK_POLL_SECONDS", 40),
+            mock.patch.object(rm, "OFFPEAK_JITTER_SECONDS", 5.0),
+            mock.patch.object(rm, "PEAK_TZ", "Europe/Amsterdam"),
+            mock.patch.object(rm, "PEAK_START_HOUR", 8),
+            mock.patch.object(rm, "PEAK_END_HOUR", 18),
+            mock.patch.object(rm, "PEAK_WEEKDAYS_ONLY", True),
+        ):
+            tue_peak_cet = datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)    # Tue 10:00 CET
+            tue_peak_cest = datetime(2026, 7, 14, 8, 0, tzinfo=timezone.utc)    # Tue 10:00 CEST
+            tue_night_cet = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)   # Tue 03:00 CET
+            tue_after_cet = datetime(2026, 12, 22, 17, 0, tzinfo=timezone.utc)  # Tue 18:00 CET
+            sat_noon_cet = datetime(2026, 12, 26, 11, 0, tzinfo=timezone.utc)   # Sat 12:00 CET
+
+            self.assertTrue(rm._is_peak_window(tue_peak_cet))
+            self.assertTrue(rm._is_peak_window(tue_peak_cest))
+            self.assertFalse(rm._is_peak_window(tue_night_cet))
+            self.assertFalse(rm._is_peak_window(tue_after_cet))
+            self.assertFalse(rm._is_peak_window(sat_noon_cet))
+
+            with mock.patch.object(rm.random, "uniform", return_value=0.0):
+                self.assertEqual(rm._next_poll_interval(tue_peak_cet), 9.0)
+                self.assertEqual(rm._next_poll_interval(tue_night_cet), 40.0)
+                self.assertEqual(rm._next_poll_interval(sat_noon_cet), 40.0)
+
+            offpeak_samples = [rm._next_poll_interval(tue_night_cet) for _ in range(50)]
+            self.assertTrue(all(35.0 <= val <= 45.0 for val in offpeak_samples))
 
     async def test_refresh_only_scan_is_fast_and_still_detects_cookie_banner_and_logout(self):
         self.server.listings = []
@@ -1112,6 +1223,256 @@ class RoommatchMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
                     await page.set_content("<header><span>Loading...</span></header>")
                     self.assertFalse(await rm.is_logged_out(page, timeout=200))
+                finally:
+                    await rm._safe_close_context(ctx)
+            finally:
+                await browser.close()
+
+    async def test_asset_blocking_skips_images_fonts_and_trackers(self):
+        self.assertTrue(rm._should_block_request("image", "https://www.roommatch.nl/portal/photo.jpg"))
+        self.assertTrue(rm._should_block_request("font", "https://www.roommatch.nl/assets/font.woff2"))
+        self.assertTrue(rm._should_block_request("media", "https://www.roommatch.nl/video.mp4"))
+        self.assertTrue(rm._should_block_request("script", "https://www.googletagmanager.com/gtm.js"))
+        self.assertTrue(rm._should_block_request("xhr", "https://google-analytics.com/collect"))
+        self.assertTrue(rm._should_block_request("script", "https://maps.googleapis.com/maps/api/js"))
+        self.assertFalse(rm._should_block_request("document", "https://www.roommatch.nl/en/offerings/to-rent"))
+        self.assertFalse(rm._should_block_request("script", "https://www.roommatch.nl/app.js"))
+        self.assertFalse(rm._should_block_request("fetch", "https://www.roommatch.nl/api/listings"))
+        self.assertFalse(rm._should_block_request("script", "https://challenges.cloudflare.com/turnstile/v0/api.js"))
+
+        slow_assets_html = (
+            '<img src="/portal/uploads/dwelling/pictures/slow.png" alt="slow">'
+            '<style>@font-face{font-family:SlowFont;src:url("/fonts/slow.woff2") format("woff2");}'
+            'body{font-family:SlowFont,sans-serif;}</style>'
+        )
+        self.server.list_extra_html = slow_assets_html
+        self.server.listings = [
+            {
+                "slug": "6001-blocked-assets",
+                "title": "Blocked Assets Offer",
+                "state": "two_step_reageer_section",
+                "extra_html": slow_assets_html,
+            }
+        ]
+
+        started = rm.time.monotonic()
+        with mock.patch.object(rm, "BLOCK_ASSETS", True):
+            async with rm.async_playwright() as pw:
+                browser = await rm.launch_browser(pw)
+                try:
+                    ok = await rm.run(browser)
+                finally:
+                    await browser.close()
+        elapsed = rm.time.monotonic() - started
+
+        self.assertTrue(ok)
+        self.assertEqual(self.server.asset_hits, [])
+        self.assertEqual(len(self.server.respond_posts), 1)
+        self.assertIn("6001-blocked-assets", self.server.respond_posts[0])
+        self.assertLess(elapsed, 10.0)
+
+    async def test_detail_page_does_not_wait_for_networkidle(self):
+        self.server.listings = []
+        async with rm.async_playwright() as pw:
+            browser = await rm.launch_browser(pw)
+            try:
+                ctx = await rm.create_context(browser)
+                page = await rm.create_page(ctx)
+                try:
+                    res = await rm.scan_once(page, ctx, fresh_login=True, refresh_only=False)
+                    self.assertEqual(res, "ok")
+
+                    with self.server.lock:
+                        self.server.listings = [
+                            {
+                                "slug": "6002-slow-bg",
+                                "title": "Slow Background XHR",
+                                "state": "slow_background_fetch",
+                            }
+                        ]
+
+                    started = rm.time.monotonic()
+                    res = await rm.scan_once(page, ctx, fresh_login=False, refresh_only=True)
+                    elapsed = rm.time.monotonic() - started
+                finally:
+                    await rm._safe_close_context(ctx)
+            finally:
+                await browser.close()
+
+        self.assertEqual(res, "ok")
+        self.assertEqual(len(self.server.respond_posts), 1)
+        self.assertIn("6002-slow-bg", self.server.respond_posts[0])
+        # /api/slow-bg takes 8s; proving we never stalled on networkidle.
+        self.assertLess(elapsed, 4.0)
+
+    async def test_multi_listing_go_back_and_ordered_telegram(self):
+        self.server.listings = [
+            {
+                "slug": "7001-multi-one",
+                "title": "Multi One",
+                "state": "two_step_reageer_section",
+            },
+            {
+                "slug": "7002-multi-two",
+                "title": "Multi Two",
+                "state": "two_step_reageer_section",
+            },
+        ]
+        events = []
+
+        async def slow_notify(msg):
+            if "New matching listing" in msg:
+                await asyncio.sleep(0.35)
+                events.append(("new", msg))
+            elif "Responded:" in msg:
+                events.append(("done", msg))
+            return True
+
+        orig_open_list = rm.open_list
+        with (
+            mock.patch.object(rm, "notify", side_effect=slow_notify),
+            mock.patch.object(rm, "open_list", wraps=orig_open_list) as open_list_spy,
+        ):
+            async with rm.async_playwright() as pw:
+                browser = await rm.launch_browser(pw)
+                try:
+                    ok = await rm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(len(self.server.respond_posts), 2)
+        self.assertEqual([e[0] for e in events], ["new", "done", "new", "done"])
+        # Only the initial scan open_list call ran; listing 2 reused go_back().
+        self.assertEqual(open_list_spy.call_count, 1)
+
+        base_detail = f"http://127.0.0.1:{self.server.port}/en/offerings/to-rent/details"
+        for slug in ("7001-multi-one", "7002-multi-two"):
+            key = rm.hashlib.sha256(f"{base_detail}/{slug}".encode()).hexdigest()
+            row = rm.get_offer(key)
+            self.assertEqual(row["status"], "responded")
+            self.assertEqual(row["notified"], 1)
+
+    async def test_rate_limit_429_exponential_backoff_keeps_session(self):
+        # First verify challenge page body detection raises RateLimitError.
+        self.server.listings = []
+        self.server.empty_text = "Just a moment..."
+        async with rm.async_playwright() as pw:
+            browser = await rm.launch_browser(pw)
+            try:
+                ctx = await rm.create_context(browser)
+                page = await rm.create_page(ctx)
+                try:
+                    with self.assertRaises(rm.RateLimitError):
+                        await rm.scan_once(page, ctx, fresh_login=True, refresh_only=False)
+                finally:
+                    await rm._safe_close_context(ctx)
+            finally:
+                await browser.close()
+
+        # Now verify HTTP 429 with Retry-After triggers backoff without re-login and recovers.
+        self.server.reset()
+        self.server.listings = []
+        orig_scan = rm.scan_once
+        orig_sleep = asyncio.sleep
+        recorded_sleeps = []
+        calls = {"n": 0}
+
+        async def inject_429_then_listing(page, context, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                with self.server.lock:
+                    self.server.path_status_queue["/en/offerings/to-rent"] = [
+                        (429, {"Retry-After": "42"})
+                    ]
+            elif calls["n"] == 3:
+                with self.server.lock:
+                    self.server.listings = [
+                        {"slug": "8001-after-429", "title": "After 429", "state": "can_respond"}
+                    ]
+            res = await orig_scan(page, context, **kwargs)
+            if calls["n"] >= 3:
+                rm.SCAN_MARGIN_SECONDS = 999.0
+            return res
+
+        async def fake_sleep(delay):
+            if delay >= 1.0:
+                recorded_sleeps.append(delay)
+                await orig_sleep(0.05)
+            else:
+                await orig_sleep(delay)
+
+        async with rm.async_playwright() as pw:
+            browser = await rm.launch_browser(pw)
+            try:
+                with (
+                    mock.patch.object(rm, "LOOP_MINUTES", 2.0),
+                    mock.patch.object(rm, "POLL_SECONDS", 1),
+                    mock.patch.object(rm, "SCAN_MARGIN_SECONDS", 0.1),
+                    mock.patch.object(rm, "scan_once", side_effect=inject_429_then_listing),
+                    mock.patch.object(rm.asyncio, "sleep", side_effect=fake_sleep),
+                ):
+                    ok = await rm.run(browser)
+            finally:
+                await browser.close()
+
+        self.assertTrue(ok)
+        self.assertGreaterEqual(calls["n"], 3)
+        self.assertTrue(
+            any(42.0 <= s <= 47.0 for s in recorded_sleeps),
+            f"Expected 429 backoff sleep in [42, 47]s, got {recorded_sleeps}",
+        )
+        # Session was preserved across the HTTP 429 (only initial login hit /room-email).
+        email_reqs = [r for r in self.server.requests if r[1].startswith("/room-email")]
+        self.assertEqual(len(email_reqs), 1)
+        self.assertEqual(len(self.server.respond_posts), 1)
+        self.assertIn("8001-after-429", self.server.respond_posts[0])
+
+    async def test_collect_listings_skips_scroll_when_actionable_and_scrolls_when_five_done(self):
+        # 1) Single actionable listing -> skip lazy-load wheel scrolling.
+        self.server.listings = [
+            {"slug": "9001-actionable", "title": "Actionable", "state": "can_respond"}
+        ]
+        async with rm.async_playwright() as pw:
+            browser = await rm.launch_browser(pw)
+            try:
+                ctx = await rm.create_context(browser)
+                page = await rm.create_page(ctx)
+                try:
+                    await rm.login(page)
+                    settled = await rm.open_list(page, rm.LIST_URL, refresh_only=False)
+                    with mock.patch.object(page.mouse, "wheel", wraps=page.mouse.wheel) as wheel_spy:
+                        items = await rm.collect_listings(page, settled=settled)
+                    self.assertEqual(wheel_spy.call_count, 0)
+                    self.assertEqual(len(items), 1)
+
+                    # 2) Five already-done listings + lazy card -> scroll runs and discovers the 6th.
+                    base_detail = f"http://127.0.0.1:{self.server.port}/en/offerings/to-rent/details"
+                    done_listings = []
+                    for i in range(1, 6):
+                        slug = f"901{i}-done"
+                        url = f"{base_detail}/{slug}"
+                        item = {
+                            "key": rm.hashlib.sha256(url.encode()).hexdigest(),
+                            "title": f"Done {i}",
+                            "url": url,
+                        }
+                        rm.save_offer(item, status="responded", attempts=0, notified=1)
+                        done_listings.append({"slug": slug, "title": f"Done {i}", "state": "already_responded"})
+
+                    with self.server.lock:
+                        self.server.listings = done_listings
+                        self.server.lazy_item_on_scroll = {
+                            "slug": "9099-lazy-new",
+                            "title": "Lazy New Offer",
+                        }
+
+                    settled = await rm.open_list(page, rm.LIST_URL, refresh_only=True)
+                    with mock.patch.object(page.mouse, "wheel", wraps=page.mouse.wheel) as wheel_spy2:
+                        items2 = await rm.collect_listings(page, settled=settled)
+                    self.assertGreaterEqual(wheel_spy2.call_count, 1)
+                    slugs2 = [it["url"].rsplit("/", 1)[-1] for it in items2]
+                    self.assertIn("9099-lazy-new", slugs2)
                 finally:
                     await rm._safe_close_context(ctx)
             finally:
